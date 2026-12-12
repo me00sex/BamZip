@@ -1,0 +1,30 @@
+[package]
+name = "bamzip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BamZip 명령줄과 탐색기 셸 통합"
+
+# 배포 exe 이름은 Python 판과 같게 둔다. 레지스트리의 Applications\BamZip.exe
+# 키와 설치 경로를 그대로 이어받기 위해서다.
+[[bin]]
+name = "BamZip"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui_extras = { version = "0.38.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+bamzip-core = { path = "../bamzip-core" }
+rfd = "0.18.0"
+serde_json = "1.0.154"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Console", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_IO"] }
+winreg = "0.56.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[build-dependencies]
+embed-resource = "3.0.12"
