@@ -150,6 +150,13 @@ pub const WRITABLE_FORMATS: &[(&str, &str)] = &[
     ("img", "IMG (.img)"),
     ("asar", "ASAR (.asar)"),
     ("cpio", "CPIO (.cpio)"),
+    ("alz", "ALZ (.alz)"),
+    ("xar", "XAR (.xar)"),
+    ("squashfs", "SquashFS (.squashfs)"),
+    ("dmg", "DMG (.dmg)"),
+    ("z", "Compress (.z)"),
+    ("ppmd", "PPMd 단일 파일 (.ppmd)"),
+    ("deflate64", "Deflate64 단일 파일 (.deflate64)"),
 ];
 
 /// 해제할 수 있는 모든 포맷의 표시 이름 (정보 화면 표시용).
@@ -157,6 +164,7 @@ pub const READABLE_FORMATS: &[&str] = &[
     "ZIP", "7Z", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "TAR.ZSTD", "GZ", "BZ2", "XZ", "ZSTD",
     "LZ4", "Brotli", "ALZ", "EGG", "CAB", "ISO", "WIM", "ARJ", "LZH", "LZMA", "Z", "CPIO", "RPM",
     "DEB", "MSI", "NSIS", "ASAR", "UDF", "IMG", "LZ5", "Lizard", "Deflate64", "PPMd", "SFX",
+    "RAR", "XAR", "SquashFS", "DMG",
 ];
 
 /// 확장자 연결 대상. 탐색기에서 더블클릭하면 BamZip 이 열 파일들.
@@ -164,7 +172,8 @@ pub const ASSOCIABLE: &[&str] = &[
     ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz2",
     ".txz", ".rar", ".7z", ".cab", ".arj", ".lzh", ".iso", ".alz", ".egg", ".wim", ".msi",
     ".nsis", ".asar", ".udf", ".img", ".cpio", ".deb", ".rpm", ".z", ".lz4", ".lz5", ".lizard",
-    ".br", ".zst", ".lzma", ".ppmd", ".tar.zst", ".tzst", ".sfx",
+    ".br", ".zst", ".lzma", ".ppmd", ".tar.zst", ".tzst", ".sfx", ".xar", ".dmg",
+    ".squashfs", ".sqfs", ".deflate64",
 ];
 
 /// 읽기만 되고 만들 수는 없는 포맷 (사용자에게 이유를 알려 주기 위함).
@@ -346,7 +355,8 @@ pub fn writer_for_with_cipher_and_volume(
         ".7z" | ".tzst" | ".zst" | ".zstd" | ".gz" | ".bz2" | ".xz" | ".wim" | ".exe"
         | ".sfx" | ".rar" | ".egg" | ".arj" | ".lzh" | ".lha" | ".cab" | ".iso"
         | ".deb" | ".rpm" | ".msi" | ".nsis" | ".udf" | ".img" | ".asar" | ".cpio"
-        | ".lz4" | ".lz5" | ".lizard" | ".br" | ".lzma" => Ok(Box::new(
+        | ".lz4" | ".lz5" | ".lizard" | ".br" | ".lzma" | ".alz" | ".xar"
+        | ".squashfs" | ".sqfs" | ".dmg" | ".z" | ".ppmd" | ".deflate64" => Ok(Box::new(
             BamArcWriter::new_with_volume(path, level, password, volume_size)?,
         )),
         _ => Err(Error::Unsupported(format!(
@@ -392,6 +402,13 @@ pub fn default_extension(fmt: &str) -> &'static str {
         "lizard" => ".lizard",
         "br" => ".br",
         "lzma" => ".lzma",
+        "alz" => ".alz",
+        "xar" => ".xar",
+        "squashfs" => ".squashfs",
+        "dmg" => ".dmg",
+        "z" => ".z",
+        "ppmd" => ".ppmd",
+        "deflate64" => ".deflate64",
         _ => ".zip",
     }
 }

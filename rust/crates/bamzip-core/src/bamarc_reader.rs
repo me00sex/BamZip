@@ -455,6 +455,9 @@ impl ArchiveWriter for BamArcWriter {
                 | bamarc::Format::Lizard
                 | bamarc::Format::Brotli
                 | bamarc::Format::Lzma
+                | bamarc::Format::Ppmd
+                | bamarc::Format::Deflate64
+                | bamarc::Format::Z
         );
         let input_path: PathBuf = if single_stream {
             let files: Vec<&(PathBuf, String)> = items.iter().filter(|(src, _)| src.is_file()).collect();

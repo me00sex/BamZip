@@ -570,6 +570,7 @@ fn unsupported_inputs() {
         open_archive(&work.path().join("없음.zip"), None),
         Err(Error::Unsupported(_))
     ));
-    assert!(writer_for(&work.path().join("x.alz"), 6, None).is_err());
+    assert!(writer_for(&work.path().join("x.alz"), 6, None).is_ok());
+    assert!(writer_for(&work.path().join("x.unknownfmt"), 6, None).is_err());
     assert!(writer_for(&work.path().join("x.rar"), 6, None).is_ok());
 }
