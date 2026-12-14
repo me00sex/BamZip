@@ -808,6 +808,868 @@ fn lzfse_decompress(input: &[u8], want: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+/// HFS+ 볼륨에서 읽은 항목 하나이다.
+struct HfsItem {
+    path: String,
+    is_dir: bool,
+    is_symlink: bool,
+    data: Vec<u8>,
+}
+
+/// 큰 숫자 필드를 읽는다.
+fn be16s(data: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]))
+}
+
+fn be32s(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([*data.get(off)?, *data.get(off + 1)?, *data.get(off + 2)?, *data.get(off + 3)?]))
+}
+
+fn be64s(data: &[u8], off: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(data.get(off..off + 8)?);
+    Some(u64::from_be_bytes(b))
+}
+
+/// HFS+ 포크 기술자이다.
+struct HfsFork {
+    logical_size: u64,
+    total_blocks: u32,
+    extents: Vec<(u32, u32)>,
+}
+
+impl HfsFork {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let logical_size = be64s(data, 0)?;
+        let total_blocks = be32s(data, 12)?;
+        let mut extents = Vec::new();
+        for i in 0..8 {
+            let start = be32s(data, 16 + i * 8)?;
+            let count = be32s(data, 20 + i * 8)?;
+            if count != 0 {
+                extents.push((start, count));
+            }
+        }
+        Some(Self { logical_size, total_blocks, extents })
+    }
+
+    fn fixed_blocks(&self) -> u32 {
+        self.extents.iter().map(|e| e.1).sum()
+    }
+}
+
+/// 볼륨 블록 범위에서 포크 내용을 읽는다.
+fn read_fork_data(image: &[u8], vol_start: usize, block_size: usize, fork: &HfsFork) -> Option<Vec<u8>> {
+    if fork.total_blocks > fork.fixed_blocks() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (start, count) in &fork.extents {
+        let from = vol_start + (*start as usize) * block_size;
+        let to = from + (*count as usize) * block_size;
+        out.extend_from_slice(image.get(from..to)?);
+    }
+    out.truncate(fork.logical_size as usize);
+    Some(out)
+}
+
+/// 카탈로그 레코드 원본이다.
+struct HfsRecord {
+    parent: u32,
+    name: String,
+    rec_type: i16,
+    cnid: u32,
+    mode: u16,
+    data_fork: Option<HfsFork>,
+}
+
+/// 카탈로그 볼륨에서 파일 트리를 만든다. 실패하면 None이다.
+fn try_hfs_plus(image: &[u8], partitions: &[Partition]) -> Option<Vec<HfsItem>> {
+    for partition in partitions {
+        let vol_start = (partition.first_sector * SECTOR) as usize;
+        if let Some(items) = parse_hfs_volume(image, vol_start) {
+            if !items.is_empty() {
+                return Some(items);
+            }
+        }
+    }
+    None
+}
+
+/// 파티션 시작 위치에서 HFS+ 볼륨을 읽는다.
+fn parse_hfs_volume(image: &[u8], vol_start: usize) -> Option<Vec<HfsItem>> {
+    let sb = image.get(vol_start + 1024..vol_start + 1024 + 512)?;
+    if &sb[0..2] != b"H+" && &sb[0..2] != b"HX" {
+        return None;
+    }
+    let block_size = be32s(sb, 40)? as usize;
+    if block_size == 0 || block_size > 1 << 20 || block_size & (block_size - 1) != 0 {
+        return None;
+    }
+    let catalog_fork = HfsFork::parse(sb.get(272..272 + 80)?)?;
+    let catalog = read_fork_data(image, vol_start, block_size, &catalog_fork)?;
+    let records = parse_catalog(&catalog)?;
+    build_hfs_items(image, vol_start, block_size, &records)
+}
+
+/// 카탈로그 B-트리를 읽어 레코드 목록을 만든다.
+fn parse_catalog(catalog: &[u8]) -> Option<Vec<HfsRecord>> {
+    if catalog.len() < 36 {
+        return None;
+    }
+    let first_leaf = be32s(catalog, 14 + 0x0A)?;
+    let node_size = be16s(catalog, 14 + 0x12)? as usize;
+    let total_nodes = be32s(catalog, 14 + 0x16)? as usize;
+    if node_size == 0 || node_size & (node_size - 1) != 0 || total_nodes == 0 {
+        return None;
+    }
+    if catalog.len() < total_nodes.checked_mul(node_size)? {
+        // 포크 길이가 선언보다 짧으면 있는 만큼만 본다.
+        if catalog.len() < node_size {
+            return None;
+        }
+    }
+    let mut records = Vec::new();
+    let mut node_index = first_leaf as usize;
+    let mut guard = 0usize;
+    while node_index != 0 {
+        guard += 1;
+        if guard > total_nodes + 1 || node_index >= total_nodes {
+            return None;
+        }
+        let node_off = node_index * node_size;
+        let node = catalog.get(node_off..node_off + node_size)?;
+        let f_link = be32s(node, 0)?;
+        let kind = *node.get(8)?;
+        let num_records = be16s(node, 10)? as usize;
+        if kind != 0xFF {
+            return None;
+        }
+        // 오프셋 표는 노드 끝에서 거꾸로 읽는다. 마지막 항목은 빈 공간 시작점이다.
+        let offset_table: Vec<usize> = (0..=num_records)
+            .map(|i| be16s(node, node_size - 2 * (i + 1)).unwrap_or(0) as usize)
+            .collect();
+        for i in 0..num_records {
+            let offs = offset_table[i];
+            let rec_end = offset_table[i + 1];
+            if offs + 8 > rec_end || rec_end > node_size {
+                return None;
+            }
+            let key_len = be16s(node, offs)? as usize;
+            if key_len < 6 || key_len & 1 != 0 || offs + 2 + key_len + 2 > rec_end {
+                return None;
+            }
+            let parent = be32s(node, offs + 2)?;
+            let name_len = be16s(node, offs + 6)? as usize;
+            if 6 + name_len * 2 != key_len {
+                return None;
+            }
+            let name_units: Vec<u16> = (0..name_len)
+                .map(|k| be16s(node, offs + 8 + k * 2).unwrap_or(0))
+                .collect();
+            let name = String::from_utf16_lossy(&name_units);
+            let type_off = offs + 2 + key_len;
+            let rec_type = i16::from_be_bytes([node[type_off], node[type_off + 1]]);
+            if rec_type != 1 && rec_type != 2 {
+                continue;
+            }
+            let rec = node.get(type_off..rec_end)?;
+            if rec.len() < 0x58 {
+                return None;
+            }
+            let cnid = be32s(rec, 8)?;
+            let mode = be16s(rec, 0x2A).unwrap_or(0);
+            let data_fork = if rec_type == 2 {
+                if rec.len() < 0x58 + 80 {
+                    return None;
+                }
+                HfsFork::parse(&rec[0x58..0x58 + 80])
+            } else {
+                None
+            };
+            records.push(HfsRecord { parent, name, rec_type, cnid, mode, data_fork });
+        }
+        node_index = f_link as usize;
+    }
+    Some(records)
+}
+
+/// 레코드 목록으로 파일 항목을 조립한다.
+fn build_hfs_items(image: &[u8], vol_start: usize, block_size: usize, records: &[HfsRecord]) -> Option<Vec<HfsItem>> {
+    let by_id: std::collections::HashMap<u32, &HfsRecord> =
+        records.iter().filter(|r| r.cnid != 0).map(|r| (r.cnid, r)).collect();
+    let mut items = Vec::new();
+    for record in records {
+        // 루트 폴더 자체는 항목으로 내지 않는다.
+        if record.cnid == 2 {
+            continue;
+        }
+        // 부모 체인을 따라 경로를 만든다. 볼륨 이름 폴더는 루트로 본다.
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = record.parent;
+        let mut guard = 0usize;
+        let mut ok = true;
+        while current != 1 && current != 0 {
+            guard += 1;
+            if guard > 64 {
+                ok = false;
+                break;
+            }
+            match by_id.get(&current) {
+                Some(parent_rec) => {
+                    if parent_rec.parent == 1 {
+                        break;
+                    }
+                    parts.push(parent_rec.name.clone());
+                    current = parent_rec.parent;
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        parts.reverse();
+        parts.push(record.name.clone());
+        let path = parts.join("/");
+        if record.rec_type == 1 {
+            items.push(HfsItem { path, is_dir: true, is_symlink: false, data: Vec::new() });
+        } else {
+            let fork = record.data_fork.as_ref()?;
+            let data = read_fork_data(image, vol_start, block_size, fork)?;
+            let is_symlink = record.mode & 0o170000 == 0o120000;
+            items.push(HfsItem { path, is_dir: false, is_symlink, data });
+        }
+    }
+    Some(items)
+}
+/// APFS 항목 하나이다.
+struct ApfsItem {
+    path: String,
+    is_dir: bool,
+    size: u64,
+    data: Vec<u8>,
+    failure: Option<String>,
+}
+
+/// 작은 숫자 필드를 읽는다.
+fn le16s(data: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]))
+}
+
+fn le32s(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([*data.get(off)?, *data.get(off + 1)?, *data.get(off + 2)?, *data.get(off + 3)?]))
+}
+
+fn le64s(data: &[u8], off: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(data.get(off..off + 8)?);
+    Some(u64::from_le_bytes(b))
+}
+
+/// APFS 오브젝트의 Fletcher-64 체크섬을 계산한다.
+fn apfs_fletcher64(block: &[u8]) -> Option<u64> {
+    if block.len() < 8 || block.len() % 4 != 0 {
+        return None;
+    }
+    const MOD: u64 = 0xFFFF_FFFF;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    for chunk in block[8..].chunks_exact(4) {
+        a += u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        b += a;
+    }
+    a %= MOD;
+    b %= MOD;
+    b = MOD - ((a + b) % MOD);
+    a = MOD - ((a + b) % MOD);
+    Some((a << 32) | b)
+}
+
+/// APFS 볼륨 읽기 맥락이다.
+struct ApfsCtx<'a> {
+    image: &'a [u8],
+    vol_start: usize,
+    block_size: usize,
+}
+
+impl<'a> ApfsCtx<'a> {
+    fn block(&self, paddr: u64) -> Option<&'a [u8]> {
+        let start = self.vol_start.checked_add((paddr as usize).checked_mul(self.block_size)?)?;
+        self.image.get(start..start + self.block_size)
+    }
+
+    fn check_object(&self, block: &[u8], expect_type: u32) -> bool {
+        if (le32s(block, 0x18).unwrap_or(0) & 0xFFFF) != expect_type {
+            return false;
+        }
+        match (le64s(block, 0), apfs_fletcher64(block)) {
+            (Some(stored), Some(calc)) => stored == calc,
+            _ => false,
+        }
+    }
+}
+
+/// 오브젝트 맵 항목이다. (xid, paddr, size, flags)
+type ApfsOmap = std::collections::HashMap<u64, (u64, u64, u32, u32)>;
+
+/// B-트리 고정 정보이다.
+#[derive(Clone, Copy)]
+struct ApfsBtreeInfo {
+    flags: u32,
+    key_size: u32,
+    val_size: u32,
+    key_count: u64,
+}
+
+/// APFS B-트리를 순회해 키-값 쌍을 모은다.
+fn walk_apfs_btree(
+    ctx: &ApfsCtx,
+    paddr: u64,
+    subtype: u32,
+    physical: bool,
+    noheader: bool,
+    vol_omap: Option<&ApfsOmap>,
+    is_root: bool,
+    binfo: &mut Option<ApfsBtreeInfo>,
+    pairs: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    depth: usize,
+) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    let block = ctx.block(paddr)?;
+    let flags = le16s(block, 0x20)? as u32;
+    let node_noheader = flags & 0x10 != 0;
+    if node_noheader != noheader {
+        return None;
+    }
+    if !noheader {
+        let expect_type = if is_root { 2 } else { 3 };
+        if !ctx.check_object(block, expect_type) {
+            return None;
+        }
+        if le32s(block, 0x1C)? != subtype {
+            return None;
+        }
+    }
+    let level = le16s(block, 0x22)?;
+    let nkeys = le32s(block, 0x24)? as usize;
+    let table_off = le16s(block, 0x28)? as usize;
+    let table_len = le16s(block, 0x2A)? as usize;
+    let is_leaf = flags & 0x2 != 0;
+    if is_leaf && level != 0 {
+        return None;
+    }
+    if !is_leaf && level == 0 {
+        return None;
+    }
+    let end_limit = if is_root {
+        if flags & 0x1 == 0 {
+            return None;
+        }
+        if ctx.block_size < 0x28 {
+            return None;
+        }
+        let info_at = ctx.block_size - 0x28;
+        let info = ApfsBtreeInfo {
+            flags: le32s(block, info_at)?,
+            key_size: le32s(block, info_at + 8)?,
+            val_size: le32s(block, info_at + 12)?,
+            key_count: le64s(block, info_at + 0x18)?,
+        };
+        if (info.flags & 0x10 != 0) != physical {
+            return None;
+        }
+        *binfo = Some(info);
+        info_at
+    } else {
+        if flags & 0x1 != 0 {
+            return None;
+        }
+        ctx.block_size
+    };
+    let info = (*binfo)?;
+    let fixed = flags & 0x4 != 0;
+    let entry_size = if fixed { 4 } else { 8 };
+    let toc_base = 0x38usize.checked_add(table_off)?;
+    let keys_base = 0x38usize.checked_add(table_len)?;
+    for i in 0..nkeys {
+        let entry_at = toc_base.checked_add(i.checked_mul(entry_size)?)?;
+        let (key, val) = if fixed {
+            let k_off = le16s(block, entry_at)? as usize;
+            let v_off = le16s(block, entry_at + 2)? as usize;
+            let k_start = keys_base.checked_add(k_off)?;
+            let key = block.get(k_start..k_start.checked_add(info.key_size as usize)?)?.to_vec();
+            if is_leaf {
+                let vend = end_limit.checked_sub(v_off)?;
+                let val = block.get(vend..vend.checked_add(info.val_size as usize)?)?.to_vec();
+                (key, val)
+            } else {
+                let vend = end_limit.checked_sub(v_off)?;
+                let child = block.get(vend..vend.checked_add(8)?)?.to_vec();
+                (key, child)
+            }
+        } else {
+            let k_off = le16s(block, entry_at)? as usize;
+            let k_len = le16s(block, entry_at + 2)? as usize;
+            let v_off = le16s(block, entry_at + 4)? as usize;
+            let v_len = le16s(block, entry_at + 6)? as usize;
+            let k_start = keys_base.checked_add(k_off)?;
+            let key = block.get(k_start..k_start.checked_add(k_len)?)?.to_vec();
+            let vend = end_limit.checked_sub(v_off)?;
+            let val = block.get(vend..vend.checked_add(v_len)?)?.to_vec();
+            (key, val)
+        };
+        if info.key_count > 0 && pairs.len() as u64 > info.key_count {
+            return None;
+        }
+        if is_leaf {
+            pairs.push((key, val));
+        } else {
+            if val.len() < 8 {
+                return None;
+            }
+            let child_oid = le64s(&val, 0)?;
+            if physical {
+                walk_apfs_btree(ctx, child_oid, subtype, physical, false, vol_omap, false, binfo, pairs, depth + 1)?;
+            } else {
+                let map = vol_omap?;
+                let &(_, child_paddr, _, child_flags) = map.get(&child_oid)?;
+                walk_apfs_btree(ctx, child_paddr, subtype, physical, child_flags & 0x8 != 0, vol_omap, false, binfo, pairs, depth + 1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+/// APFS B-트리 하나를 통째로 읽는다.
+fn read_apfs_btree(
+    ctx: &ApfsCtx,
+    root_paddr: u64,
+    subtype: u32,
+    physical: bool,
+    noheader: bool,
+    vol_omap: Option<&ApfsOmap>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut pairs = Vec::new();
+    let mut binfo = None;
+    walk_apfs_btree(ctx, root_paddr, subtype, physical, noheader, vol_omap, true, &mut binfo, &mut pairs, 0)?;
+    Some(pairs)
+}
+
+/// 물리 오브젝트 맵 하나를 읽는다.
+fn read_apfs_omap(ctx: &ApfsCtx, omap_paddr: u64) -> Option<ApfsOmap> {
+    let block = ctx.block(omap_paddr)?;
+    if le64s(block, 8)? != omap_paddr || !ctx.check_object(block, 0xB) {
+        return None;
+    }
+    let tree_oid = le64s(block, 0x30)?;
+    let pairs = read_apfs_btree(ctx, tree_oid, 0xB, true, false, None)?;
+    let mut map: ApfsOmap = std::collections::HashMap::new();
+    for (key, val) in &pairs {
+        if key.len() < 16 || val.len() < 16 {
+            return None;
+        }
+        let oid = le64s(key, 0)?;
+        let xid = le64s(key, 8)?;
+        let flags = le32s(val, 0)?;
+        let size = le32s(val, 4)?;
+        let paddr = le64s(val, 8)?;
+        let slot = map.entry(oid).or_insert((xid, paddr, size, flags));
+        if xid >= slot.0 {
+            *slot = (xid, paddr, size, flags);
+        }
+    }
+    Some(map)
+}
+
+/// GPT에서 파티션 시작 바이트 위치를 찾는다.
+fn gpt_partition_starts(image: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let Some(hdr) = image.get(512..1024) else { return starts };
+    if &hdr[0..8] != b"EFI PART" {
+        return starts;
+    }
+    let entries_lba = le64s(hdr, 72).unwrap_or(0) as usize;
+    let num_entries = le32s(hdr, 80).unwrap_or(0) as usize;
+    let entry_size = le32s(hdr, 84).unwrap_or(0) as usize;
+    if entries_lba == 0 || num_entries == 0 || num_entries > 1024 || entry_size < 128 {
+        return starts;
+    }
+    let base = entries_lba * 512;
+    for i in 0..num_entries {
+        let Some(entry) = image.get(base + i * entry_size..base + i * entry_size + 128) else { break };
+        if entry[0..16].iter().all(|b| *b == 0) {
+            continue;
+        }
+        let first = le64s(entry, 32).unwrap_or(0) as usize;
+        if first > 0 {
+            starts.push(first * 512);
+        }
+    }
+    starts
+}
+
+/// 모든 시작 후보에서 APFS 볼륨을 찾는다.
+fn try_apfs_plus(image: &[u8], partitions: &[Partition]) -> Option<Vec<ApfsItem>> {
+    let mut starts: Vec<usize> = partitions.iter().map(|p| (p.first_sector * SECTOR) as usize).collect();
+    starts.extend(gpt_partition_starts(image));
+    for vol_start in starts {
+        if let Some(items) = parse_apfs_volume(image, vol_start) {
+            if !items.is_empty() {
+                return Some(items);
+            }
+        }
+    }
+    None
+}
+
+/// 파티션 시작 위치에서 APFS 볼륨을 읽는다.
+fn parse_apfs_volume(image: &[u8], vol_start: usize) -> Option<Vec<ApfsItem>> {
+    let head = image.get(vol_start..vol_start + 4096)?;
+    if &head[32..36] != b"NXSB" || le64s(head, 8)? != 1 {
+        return None;
+    }
+    if (le32s(head, 0x18)? & 0xFFFF) != 1 {
+        return None;
+    }
+    let block_size = le32s(head, 0x24)? as usize;
+    if !(4096..=65536).contains(&block_size) || block_size & (block_size - 1) != 0 {
+        return None;
+    }
+    let ctx = ApfsCtx { image, vol_start, block_size };
+    let nx = ctx.block(0)?;
+    if !ctx.check_object(nx, 1) {
+        return None;
+    }
+    let container_omap_oid = le64s(nx, 0xa0)?;
+    let max_fs = (le32s(nx, 0xb4)? as usize).min(100);
+    let container_omap = read_apfs_omap(&ctx, container_omap_oid)?;
+    for i in 0..max_fs {
+        let fs_oid = le64s(nx, 0xb8 + i * 8)?;
+        if fs_oid == 0 {
+            continue;
+        }
+        let &(_, vol_paddr, vol_size, _) = container_omap.get(&fs_oid)?;
+        if (vol_size as usize) < block_size {
+            continue;
+        }
+        let apsb = ctx.block(vol_paddr)?;
+        if &apsb[32..36] != b"APSB" || !ctx.check_object(apsb, 0xd) {
+            continue;
+        }
+        let incompatible = le64s(apsb, 0x38).unwrap_or(0);
+        let vol_omap_oid = le64s(apsb, 0x80)?;
+        let root_tree_oid = le64s(apsb, 0x88)?;
+        let Some(vol_omap) = read_apfs_omap(&ctx, vol_omap_oid) else { continue };
+        let Some(&(_, root_paddr, root_size, root_flags)) = vol_omap.get(&root_tree_oid) else { continue };
+        if (root_size as usize) < block_size {
+            continue;
+        }
+        let Some(pairs) = read_apfs_btree(&ctx, root_paddr, 0xe, false, root_flags & 0x8 != 0, Some(&vol_omap)) else { continue };
+        if let Some(items) = build_apfs_items(&ctx, &pairs, incompatible) {
+            if !items.is_empty() {
+                return Some(items);
+            }
+        }
+    }
+    None
+}
+
+/// 아이노드 정보이다.
+struct ApfsInode {
+    mode: u16,
+    dstream_size: Option<u64>,
+    uncompressed_size: u64,
+    internal_flags: u64,
+}
+
+/// 디렉터리 레코드이다.
+struct ApfsDrec {
+    parent: u64,
+    name: String,
+    file_id: u64,
+    flags: u16,
+}
+
+/// 익스텐트 하나이다.
+struct ApfsExtent {
+    logical: u64,
+    len: u64,
+    phys: u64,
+}
+
+/// 심볼릭 링크 대상이다.
+enum ApfsSymlink {
+    Embedded(Vec<u8>),
+    Stream(u64),
+}
+
+/// 파일 레코드 쌍으로 항목을 조립한다.
+fn build_apfs_items(ctx: &ApfsCtx, pairs: &[(Vec<u8>, Vec<u8>)], incompatible: u64) -> Option<Vec<ApfsItem>> {
+    let hashed = incompatible & (1 | 8) != 0;
+    let mut inodes: std::collections::HashMap<u64, ApfsInode> = std::collections::HashMap::new();
+    let mut drecs: Vec<ApfsDrec> = Vec::new();
+    let mut extents: std::collections::HashMap<u64, Vec<ApfsExtent>> = std::collections::HashMap::new();
+    let mut symlinks: std::collections::HashMap<u64, ApfsSymlink> = std::collections::HashMap::new();
+    let mut decmpfs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for (key, val) in pairs {
+        if key.len() < 8 {
+            return None;
+        }
+        let key0 = le64s(key, 0)?;
+        let id = key0 & 0x0FFF_FFFF_FFFF_FFFF;
+        let ty = key0 >> 60;
+        match ty {
+            3 => {
+                if key.len() != 8 || val.len() < 0x5c {
+                    return None;
+                }
+                let mut dstream_size = None;
+                if val.len() > 0x5c {
+                    let xf = &val[0x5c..];
+                    if xf.len() < 4 {
+                        return None;
+                    }
+                    let num_exts = le16s(xf, 0)? as usize;
+                    let mut offset = 4usize.checked_add(num_exts.checked_mul(4)?)?;
+                    for k in 0..num_exts {
+                        let field_at = 4 + k * 4;
+                        let x_type = *xf.get(field_at)?;
+                        let x_size = le16s(xf, field_at + 2)? as usize;
+                        let ceil = (x_size + 7) & !7usize;
+                        if x_type == 8 && x_size == 40 {
+                            dstream_size = Some(le64s(xf, offset)?);
+                        }
+                        offset = offset.checked_add(ceil)?;
+                        if offset > xf.len() {
+                            return None;
+                        }
+                    }
+                }
+                inodes.insert(id, ApfsInode {
+                    mode: le16s(val, 0x50)?,
+                    dstream_size,
+                    uncompressed_size: le64s(val, 0x54)?,
+                    internal_flags: le64s(val, 0x30)?,
+                });
+            }
+            9 => {
+                let name = if hashed {
+                    if key.len() < 12 {
+                        return None;
+                    }
+                    let len = (le32s(key, 8)? & 0x3FF) as usize;
+                    let raw = key.get(12..12 + len)?;
+                    String::from_utf8_lossy(raw).trim_end_matches('\0').to_string()
+                } else {
+                    if key.len() < 10 {
+                        return None;
+                    }
+                    let len = le16s(key, 8)? as usize;
+                    let raw = key.get(10..10 + len)?;
+                    String::from_utf8_lossy(raw).trim_end_matches('\0').to_string()
+                };
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                if val.len() < 0x12 {
+                    return None;
+                }
+                drecs.push(ApfsDrec { parent: id, name, file_id: le64s(val, 0)?, flags: le16s(val, 0x10)? });
+            }
+            8 => {
+                if key.len() < 16 || val.len() < 16 {
+                    return None;
+                }
+                extents.entry(id).or_default().push(ApfsExtent {
+                    logical: le64s(key, 8)?,
+                    len: le64s(val, 0)? & 0x00FF_FFFF_FFFF_FFFF,
+                    phys: le64s(val, 8)?,
+                });
+            }
+            4 => {
+                if key.len() < 10 {
+                    return None;
+                }
+                let name_len = le16s(key, 8)? as usize;
+                let raw = key.get(10..10 + name_len)?;
+                let name = String::from_utf8_lossy(raw).trim_end_matches('\0').to_string();
+                if val.len() < 4 {
+                    return None;
+                }
+                let xflags = le16s(val, 0)?;
+                let xlen = le16s(val, 2)? as usize;
+                if name == "com.apple.fs.symlink" {
+                    if xflags & 0x2 != 0 {
+                        let xdata = val.get(4..4 + xlen)?;
+                        symlinks.insert(id, ApfsSymlink::Embedded(xdata.to_vec()));
+                    } else if xflags & 0x1 != 0 {
+                        if val.len() < 12 {
+                            return None;
+                        }
+                        symlinks.insert(id, ApfsSymlink::Stream(le64s(val, 4)?));
+                    }
+                } else if name == "com.apple.decmpfs" {
+                    decmpfs.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut items = Vec::new();
+    for drec in &drecs {
+        // 부모 체인을 따라 경로를 만든다. 루트 디렉터리(2)와 그 위(1)는 경로에 넣지 않는다.
+        let mut parts: Vec<String> = vec![drec.name.clone()];
+        let mut current = drec.parent;
+        let mut guard = 0usize;
+        let mut ok = true;
+        while current != 1 && current != 2 {
+            guard += 1;
+            if guard > 64 {
+                ok = false;
+                break;
+            }
+            match drecs.iter().find(|d| d.file_id == current) {
+                Some(parent_rec) => {
+                    parts.push(parent_rec.name.clone());
+                    current = parent_rec.parent;
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        parts.reverse();
+        let path = parts.join("/");
+        let inode = inodes.get(&drec.file_id);
+        let mode_type = inode.map(|n| n.mode & 0o170000).unwrap_or(0);
+        let is_dir = mode_type == 0o040000 || (inode.is_none() && drec.flags == 4);
+        if is_dir {
+            items.push(ApfsItem { path, is_dir: true, size: 0, data: Vec::new(), failure: None });
+            continue;
+        }
+        let is_link = mode_type == 0o120000 || (inode.is_none() && drec.flags == 10);
+        if is_link {
+            let target: Option<Vec<u8>> = match symlinks.get(&drec.file_id) {
+                Some(ApfsSymlink::Embedded(data)) => Some(data.clone()),
+                Some(ApfsSymlink::Stream(stream_id)) => {
+                    let mut buf = Vec::new();
+                    read_apfs_extents(ctx, extents.get(stream_id), &mut buf);
+                    Some(buf)
+                }
+                None => None,
+            };
+            match target {
+                Some(data) => {
+                    let size = data.len() as u64;
+                    items.push(ApfsItem { path, is_dir: false, size, data, failure: None });
+                }
+                None => items.push(ApfsItem { path, is_dir: false, size: 0, data: Vec::new(), failure: Some("apfs: 심볼릭 링크 대상을 찾을 수 없다".to_string()) }),
+            }
+            continue;
+        }
+        if decmpfs.contains(&drec.file_id) {
+            let size = inode.map(|n| if n.internal_flags & 0x40000 != 0 { n.uncompressed_size } else { n.dstream_size.unwrap_or(0) }).unwrap_or(0);
+            items.push(ApfsItem { path, is_dir: false, size, data: Vec::new(), failure: Some("apfs: decmpfs 압축 파일은 아직 지원하지 않는다".to_string()) });
+            continue;
+        }
+        let file_extents = extents.get(&drec.file_id);
+        let want_size = inode.and_then(|n| n.dstream_size).unwrap_or_else(|| {
+            file_extents.map(|list| list.iter().map(|e| e.len).sum()).unwrap_or(0)
+        });
+        if want_size > ctx.image.len() as u64 {
+            items.push(ApfsItem { path, is_dir: false, size: want_size, data: Vec::new(), failure: Some("apfs: 파일 크기가 비정상이다".to_string()) });
+            continue;
+        }
+        let mut data = vec![0u8; want_size as usize];
+        let mut failed = false;
+        if let Some(list) = file_extents {
+            let mut sorted: Vec<&ApfsExtent> = list.iter().collect();
+            sorted.sort_by_key(|e| e.logical);
+            for ext in sorted {
+                if ext.phys != 0 {
+                    let src_start = (ext.phys as usize).checked_mul(ctx.block_size).and_then(|v| ctx.vol_start.checked_add(v));
+                    match src_start {
+                        Some(at) => {
+                            let take = (ext.len as usize).min((want_size as usize).saturating_sub(ext.logical as usize));
+                            if ext.logical as usize + take > data.len() {
+                                failed = true;
+                                break;
+                            }
+                            match ctx.image.get(at..at + take) {
+                                Some(chunk) => data[ext.logical as usize..ext.logical as usize + take].copy_from_slice(chunk),
+                                None => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if failed {
+            items.push(ApfsItem { path, is_dir: false, size: want_size, data: Vec::new(), failure: Some("apfs: 익스텐트 범위가 잘못됐다".to_string()) });
+        } else {
+            items.push(ApfsItem { path, is_dir: false, size: want_size, data, failure: None });
+        }
+    }
+    Some(items)
+}
+
+/// 익스텐트 목록을 이어 붙인다(심볼릭 링크 스트림용).
+fn read_apfs_extents(ctx: &ApfsCtx, list: Option<&Vec<ApfsExtent>>, out: &mut Vec<u8>) {
+    if let Some(list) = list {
+        let mut sorted: Vec<&ApfsExtent> = list.iter().collect();
+        sorted.sort_by_key(|e| e.logical);
+        for ext in sorted {
+            if ext.phys == 0 {
+                out.resize(out.len() + ext.len as usize, 0);
+                continue;
+            }
+            let Some(at) = (ext.phys as usize).checked_mul(ctx.block_size).and_then(|v| ctx.vol_start.checked_add(v)) else { continue };
+            match ctx.image.get(at..at + ext.len as usize) {
+                Some(chunk) => out.extend_from_slice(chunk),
+                None => out.resize(out.len() + ext.len as usize, 0),
+            }
+        }
+    }
+}
+/// 모든 파티션 구간을 풀어 가상 디스크 이미지를 만든다.
+fn build_image(data: &[u8], partitions: &[Partition], options: &Options) -> Result<Vec<u8>> {
+    let total_bytes = total_sectors(partitions) * SECTOR;
+    if total_bytes > options.limits.max_uncompressed {
+        return Err(Error::LimitExceeded("dmg: 해제 크기가 너무 크다".into()));
+    }
+    let mut image = vec![0u8; total_bytes as usize];
+    for partition in partitions {
+        for run in &partition.runs {
+            options.check_cancel()?;
+            let decoded = decode_run(data, partition, run)?;
+            let dest = ((partition.first_sector + run.sector_start) * SECTOR) as usize;
+            if dest > image.len() {
+                return Err(Error::InvalidArchive("dmg: 구간 위치가 범위를 벗어났다".into()));
+            }
+            let take = decoded.len().min(image.len() - dest);
+            image[dest..dest + take].copy_from_slice(&decoded[..take]);
+        }
+    }
+    Ok(image)
+}
+
 /// 구간 데이터 슬라이스를 꺼낸다.
 fn run_slice<'a>(data: &'a [u8], partition: &Partition, run: &Run) -> Result<&'a [u8]> {
     let pos = (partition.data_start + run.comp_offset) as usize;
@@ -829,6 +1691,20 @@ fn image_name(archive: &Path) -> String {
 
 /// DMG 백엔드이다.
 pub struct DmgBackend;
+
+impl DmgBackend {
+    /// 이미지를 만들고 HFS+ 항목을 읽는다. 없으면 None이다.
+    fn hfs_items(&self, data: &[u8], partitions: &[Partition], options: &Options) -> Option<Vec<HfsItem>> {
+        let image = build_image(data, partitions, options).ok()?;
+        try_hfs_plus(&image, partitions)
+    }
+
+    /// 이미지를 만들고 APFS 항목을 읽는다. 없으면 None이다.
+    fn apfs_items(&self, data: &[u8], partitions: &[Partition], options: &Options) -> Option<Vec<ApfsItem>> {
+        let image = build_image(data, partitions, options).ok()?;
+        try_apfs_plus(&image, partitions)
+    }
+}
 
 impl ArchiveBackend for DmgBackend {
     fn id(&self) -> &'static str {
@@ -933,21 +1809,65 @@ impl ArchiveBackend for DmgBackend {
         let data = std::fs::read(archive)?;
         let partitions = parse_partitions(&data)?;
         let total_bytes = total_sectors(&partitions) * SECTOR;
-        if total_bytes > options.limits.max_uncompressed {
-            return Err(Error::LimitExceeded("dmg: 해제 크기가 너무 크다".into()));
-        }
-        let mut image = vec![0u8; total_bytes as usize];
-        for partition in &partitions {
-            for run in &partition.runs {
+        let image = build_image(&data, &partitions, options)?;
+        // HFS+ 볼륨이 있으면 파일 트리로 추출하고 없으면 이미지 통째로 낸다.
+        if let Some(items) = try_hfs_plus(&image, &partitions) {
+            std::fs::create_dir_all(destination)?;
+            let mut total = 0u64;
+            let mut result = Vec::new();
+            for item in &items {
                 options.check_cancel()?;
-                let decoded = decode_run(&data, partition, run)?;
-                let dest = ((partition.first_sector + run.sector_start) * SECTOR) as usize;
-                if dest > image.len() {
-                    return Err(Error::InvalidArchive("dmg: 구간 위치가 범위를 벗어났다".into()));
+                let relative = crate::common::entry_path(&item.path)?;
+                let entry = Entry {
+                    path: relative.clone(),
+                    size: if item.is_dir { 0 } else { item.data.len() as u64 },
+                    compressed_size: 0,
+                    is_dir: item.is_dir,
+                    crc32: None,
+                    encrypted: false,
+                };
+                crate::common::enforce_limits(&entry, &mut total, options)?;
+                result.push(entry);
+                let target = safe_join(destination, &crate::common::sanitize_rel_path(&relative))?;
+                if item.is_dir {
+                    std::fs::create_dir_all(&target)?;
+                } else {
+                    ensure_parent(&target)?;
+                    File::create(&target)?.write_all(&item.data)?;
                 }
-                let take = decoded.len().min(image.len() - dest);
-                image[dest..dest + take].copy_from_slice(&decoded[..take]);
             }
+            return Ok(result);
+        }
+        // APFS 볼륨이 있으면 파일 트리로 추출하고 없으면 이미지 통째로 낸다.
+        if let Some(items) = try_apfs_plus(&image, &partitions) {
+            std::fs::create_dir_all(destination)?;
+            let mut total = 0u64;
+            let mut result = Vec::new();
+            for item in &items {
+                options.check_cancel()?;
+                if let Some(message) = &item.failure {
+                    return Err(Error::Backend(message.clone()));
+                }
+                let relative = crate::common::entry_path(&item.path)?;
+                let entry = Entry {
+                    path: relative.clone(),
+                    size: item.size,
+                    compressed_size: 0,
+                    is_dir: item.is_dir,
+                    crc32: None,
+                    encrypted: false,
+                };
+                crate::common::enforce_limits(&entry, &mut total, options)?;
+                result.push(entry);
+                let target = safe_join(destination, &crate::common::sanitize_rel_path(&relative))?;
+                if item.is_dir {
+                    std::fs::create_dir_all(&target)?;
+                } else {
+                    ensure_parent(&target)?;
+                    File::create(&target)?.write_all(&item.data)?;
+                }
+            }
+            return Ok(result);
         }
         let name = image_name(archive);
         let target = safe_join(destination, Path::new(&name))?;
@@ -964,9 +1884,31 @@ impl ArchiveBackend for DmgBackend {
         }])
     }
 
-    fn list(&self, archive: &Path, _options: &Options) -> Result<Vec<Entry>> {
+    fn list(&self, archive: &Path, options: &Options) -> Result<Vec<Entry>> {
         let data = std::fs::read(archive)?;
         let partitions = parse_partitions(&data)?;
+        // HFS+ 볼륨이 있으면 파일 목록을 돌려준다.
+        if let Some(items) = self.hfs_items(&data, &partitions, options) {
+            return Ok(items.iter().map(|item| Entry {
+                path: PathBuf::from(&item.path),
+                size: if item.is_dir { 0 } else { item.data.len() as u64 },
+                compressed_size: 0,
+                is_dir: item.is_dir,
+                crc32: None,
+                encrypted: false,
+            }).collect());
+        }
+        // APFS 볼륨이 있으면 파일 목록을 돌려준다.
+        if let Some(items) = self.apfs_items(&data, &partitions, options) {
+            return Ok(items.iter().map(|item| Entry {
+                path: PathBuf::from(&item.path),
+                size: item.size,
+                compressed_size: 0,
+                is_dir: item.is_dir,
+                crc32: None,
+                encrypted: false,
+            }).collect());
+        }
         let total_bytes = total_sectors(&partitions) * SECTOR;
         Ok(vec![Entry {
             path: PathBuf::from(image_name(archive)),

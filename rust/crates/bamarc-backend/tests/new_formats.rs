@@ -45,18 +45,14 @@ fn extract_tree(archive: &Path, format: Format, tag: &str) -> BTreeMap<String, V
 }
 
 #[test]
-fn dmg_zlib_and_bzip2_extract_to_same_image() {
-    let zlib_files = extract_tree(&fixture("dmg_zlib.dmg"), Format::Dmg, "dmgz");
-    assert_eq!(zlib_files.len(), 1);
-    let image = zlib_files.values().next().unwrap();
-    assert_eq!(image.len(), 3796 * 512);
-    assert_eq!(&image[512..520], b"EFI PART");
-    let bzip_files = extract_tree(&fixture("dmg_bzip2.dmg"), Format::Dmg, "dmgz2");
-    let image2 = bzip_files.values().next().unwrap();
-    assert_eq!(image, image2);
-    for (name, tag) in [("dmg_adc.dmg", "dmgadc"), ("dmg_lzma.dmg", "dmglzma"), ("dmg_lzfse.dmg", "dmglzfse")] {
+fn dmg_all_codecs_extract_same_hfs_tree() {
+    // HFS+ 볼륨 안의 TEST 폴더가 보인다. 코덱이 달라도 내용은 같다.
+    let baseline = extract_tree(&fixture("dmg_zlib.dmg"), Format::Dmg, "dmgz");
+    assert_eq!(baseline.get("hello.txt").map(|v| v.len()), Some(10), "{baseline:?}");
+    assert_eq!(baseline.get("sub/nested.txt").map(|v| v.len()), Some(12));
+    for (name, tag) in [("dmg_bzip2.dmg", "dmgz2"), ("dmg_adc.dmg", "dmgadc"), ("dmg_lzma.dmg", "dmglzma"), ("dmg_lzfse.dmg", "dmglzfse")] {
         let files = extract_tree(&fixture(name), Format::Dmg, tag);
-        assert_eq!(files.values().next().unwrap(), image, "{name}");
+        assert_eq!(files, baseline, "{name}");
     }
 }
 
@@ -102,6 +98,13 @@ fn alz_sample_fixture_reads() {
     assert_eq!(editor.size, 912);
     let files = extract_tree(&fixture("EggDotNet-0.4.0-beta.alz"), Format::Alz, "alzsample");
     assert_eq!(files.get(".editorconfig").map(|v| v.len()), Some(912));
+}
+
+#[test]
+fn apfs_dmg_extracts_volume_files() {
+    let files = extract_tree(&fixture("apfs.dmg"), Format::Dmg, "apfsdmg");
+    assert_eq!(files.get("hello.txt").map(|v| v.as_slice()), Some(b"hello apfs world\n".as_slice()), "{files:?}");
+    assert_eq!(files.get("sub/nested.txt").map(|v| v.as_slice()), Some(b"nested apfs file\n".as_slice()));
 }
 
 #[test]
