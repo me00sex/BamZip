@@ -654,21 +654,54 @@ fn walk(data: &[u8], sup: &Super) -> Result<Vec<WalkItem>> {
     Ok(items)
 }
 
-/// 메타데이터 흐름을 저장 블록들로 쓴다. 블록마다 2바이트 헤더를 붙인다.
-fn write_meta_table(stream: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// 메타데이터 흐름을 블록들로 만든다. 코덱으로 줄면 압축 블록을 낸다.
+fn meta_blocks(stream: &[u8], codec: u16, compress: bool) -> Result<Vec<(u16, Vec<u8>)>> {
+    let mut blocks = Vec::new();
     for chunk in stream.chunks(META_BLOCK) {
-        out.extend_from_slice(&((0x8000u16) | (chunk.len() as u16)).to_le_bytes());
-        out.extend_from_slice(chunk);
+        if compress {
+            let encoded = compress_block(codec, chunk)?;
+            if encoded.len() < chunk.len() {
+                blocks.push((encoded.len() as u16, encoded));
+                continue;
+            }
+        }
+        blocks.push((0x8000u16 | (chunk.len() as u16), chunk.to_vec()));
+    }
+    Ok(blocks)
+}
+
+/// 블록별 디스크 시작 위치를 표 시작 기준 상대값으로 구한다.
+fn meta_prefix(blocks: &[(u16, Vec<u8>)]) -> Vec<u64> {
+    let mut pos = 0u64;
+    let mut out = Vec::with_capacity(blocks.len());
+    for (_, payload) in blocks {
+        out.push(pos);
+        pos += 2 + payload.len() as u64;
     }
     out
 }
 
-/// 흐름 오프셋을 메타데이터 참조로 바꾼다. 저장 블록은 8192바이트마다 2바이트 헤더가 붙는다.
-fn seg_ref(stream_off: usize) -> u64 {
-    let block_index = (stream_off / META_BLOCK) as u64;
-    let block_pos = block_index * (META_BLOCK as u64 + 2);
-    (block_pos << 16) | ((stream_off % META_BLOCK) as u64)
+fn meta_disk_len(blocks: &[(u16, Vec<u8>)]) -> u64 {
+    blocks.iter().map(|(_, payload)| 2 + payload.len() as u64).sum()
+}
+
+fn meta_bytes(blocks: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (header, payload) in blocks {
+        out.extend_from_slice(&header.to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// 흐름 오프셋이 속한 블록의 디스크 위치를 구한다.
+fn meta_stream_blockpos(prefix: &[u64], stream_off: usize) -> u32 {
+    prefix.get(stream_off / META_BLOCK).copied().unwrap_or(0) as u32
+}
+
+/// 흐름 오프셋을 메타데이터 참조로 바꾼다.
+fn meta_ref_for(prefix: &[u64], stream_off: usize) -> u64 {
+    ((meta_stream_blockpos(prefix, stream_off) as u64) << 16) | ((stream_off % META_BLOCK) as u64)
 }
 
 /// 파일 시각을 유닉스 초로 바꾼다.
@@ -856,137 +889,234 @@ impl ArchiveBackend for SquashfsBackend {
         }
         flush_fragment(&mut frag_buf, &mut frag_area, &mut frag_entries, codec_id)?;
 
-        // 디렉터리 흐름을 만든다. 항목마다 헤더 하나를 쓴다.
-        let mut dir_stream: Vec<u8> = Vec::new();
-        let mut dir_listing_off: Vec<usize> = vec![0; flat.len()];
-        let mut dir_listing_len: Vec<usize> = vec![0; flat.len()];
-        // 아이노드 흐름 오프셋을 먼저 정한다. REG는 32+블록목록, DIR은 32이다.
-        {
-            let mut off = 0usize;
-            for node in flat.iter_mut() {
-                node.stream_off = off;
-                off += 32;
-                if !node.is_dir {
-                    off += node.blocks.len() * 4;
-                }
-            }
+        // 디렉터리 목록 구조를 정한다. 항목마다 헤더 하나를 쓴다.
+        // 큰 디렉터리는 확장(LDIR) 아이노드를 쓰고 메타 블록 경계마다 색인을 단다.
+        #[derive(Clone)]
+        struct DirPlan {
+            listing_len: usize,
+            is_ldir: bool,
+            indexes: Vec<(usize, String)>,
         }
-        let inode_block_pos = |stream_off: usize| -> u32 {
-            ((stream_off / META_BLOCK) * (META_BLOCK + 2)) as u32
-        };
+        let mut plans: Vec<DirPlan> = vec![DirPlan { listing_len: 0, is_ldir: false, indexes: Vec::new() }; flat.len()];
         for idx in 0..flat.len() {
             if !flat[idx].is_dir {
                 continue;
             }
             options.check_cancel()?;
-            dir_listing_off[idx] = dir_stream.len();
-            let children = flat[idx].children.clone();
-            for child_idx in children {
+            let mut offset = 0usize;
+            let mut index_count_offset = 0usize;
+            let mut indexes: Vec<(usize, String)> = Vec::new();
+            let mut byte_count = 0usize;
+            for &child_idx in &flat[idx].children {
                 let child = &flat[child_idx];
                 let name_len = child.name.len();
                 if name_len == 0 || name_len > 256 {
                     return Err(Error::InvalidArchive("squashfs: 이름이 너무 길다".into()));
                 }
-                dir_stream.extend_from_slice(&0u32.to_le_bytes());
-                dir_stream.extend_from_slice(&inode_block_pos(child.stream_off).to_le_bytes());
-                dir_stream.extend_from_slice(&child.number.to_le_bytes());
-                dir_stream.extend_from_slice(&((child.stream_off % META_BLOCK) as u16).to_le_bytes());
-                dir_stream.extend_from_slice(&0i16.to_le_bytes());
-                dir_stream.extend_from_slice(&(if child.is_dir { T_DIR } else { T_FILE }).to_le_bytes());
-                dir_stream.extend_from_slice(&((name_len - 1) as u16).to_le_bytes());
-                dir_stream.extend_from_slice(child.name.as_bytes());
+                byte_count += 8 + name_len;
+                if offset != 0 && (offset + 8 + name_len).saturating_sub(index_count_offset) > META_BLOCK {
+                    indexes.push((offset, child.name.clone()));
+                    index_count_offset = offset;
+                }
+                offset += 12 + 8 + name_len;
             }
-            dir_listing_len[idx] = dir_stream.len() - dir_listing_off[idx];
-            if dir_listing_len[idx] + 3 > 0xFFFF {
-                return Err(Error::InvalidArchive("squashfs: 디렉터리 목록이 너무 크다".into()));
+            let is_ldir = !(flat[idx].children.len() < 257 && byte_count < META_BLOCK) || offset + 3 > 0xFFFF;
+            plans[idx] = DirPlan { listing_len: offset, is_ldir, indexes: if is_ldir { indexes } else { Vec::new() } };
+        }
+        // 아이노드 흐름 오프셋을 정한다.
+        let mut inode_stream_len = 0usize;
+        for (idx, node) in flat.iter_mut().enumerate() {
+            node.stream_off = inode_stream_len;
+            inode_stream_len += if node.is_dir {
+                if plans[idx].is_ldir {
+                    40 + plans[idx].indexes.iter().map(|(_, n)| 12 + n.len()).sum::<usize>()
+                } else {
+                    32
+                }
+            } else {
+                32 + node.blocks.len() * 4
+            };
+        }
+        let dir_stream_len: usize = plans.iter().map(|p| p.listing_len).sum();
+        let mut dir_listing_off: Vec<usize> = vec![0; flat.len()];
+        {
+            let mut at = 0usize;
+            for (idx, plan) in plans.iter().enumerate() {
+                dir_listing_off[idx] = at;
+                at += plan.listing_len;
             }
         }
-
-        // 레이아웃 크기를 정한다.
-        let inode_stream_len: usize = flat.iter().map(|n| 32 + if n.is_dir { 0 } else { n.blocks.len() * 4 }).sum();
-        let inode_table_start = 96u64;
-        let inode_disk_len = write_meta_table(&vec![0u8; inode_stream_len]).len() as u64;
-        let directory_table_start = inode_table_start + inode_disk_len;
-        let dir_disk_len = write_meta_table(&dir_stream).len() as u64;
-        let fragment_table_start = directory_table_start + dir_disk_len;
         let frag_stream_len = frag_entries.len() * 16;
-        let frag_disk_len = write_meta_table(&vec![0u8; frag_stream_len]).len() as u64;
         let frag_ref_count = frag_stream_len.div_ceil(META_BLOCK);
         let frag_refs_len = (frag_ref_count * 8) as u64;
-        let id_table_start = fragment_table_start + frag_refs_len + frag_disk_len;
-        let data_start = id_table_start + 8 + 6;
-        let bytes_used = data_start + data_area.len() as u64 + frag_area.len() as u64;
-        if bytes_used > u32::MAX as u64 {
-            return Err(Error::LimitExceeded("squashfs: 이미지가 너무 크다".into()));
-        }
-
-        // 아이노드 흐름을 만든다.
-        let mut inode_stream: Vec<u8> = Vec::with_capacity(inode_stream_len);
-        for node in flat.iter() {
-            if node.is_dir {
-                let subdirs = node.children.iter().filter(|c| flat[**c].is_dir).count() as u32;
-                inode_stream.extend_from_slice(&T_DIR.to_le_bytes());
-                inode_stream.extend_from_slice(&0o755u16.to_le_bytes());
-                inode_stream.extend_from_slice(&0u16.to_le_bytes());
-                inode_stream.extend_from_slice(&0u16.to_le_bytes());
-                inode_stream.extend_from_slice(&node.mtime.to_le_bytes());
-                inode_stream.extend_from_slice(&node.number.to_le_bytes());
-                // 디렉터리 시작 위치는 패치 단계에서 채운다.
-                inode_stream.extend_from_slice(&0u32.to_le_bytes());
-                inode_stream.extend_from_slice(&(subdirs + 2).to_le_bytes());
-                inode_stream.extend_from_slice(&((dir_listing_len[flat.iter().position(|n| std::ptr::eq(n, node)).unwrap_or(0)] + 3) as u16).to_le_bytes());
-                inode_stream.extend_from_slice(&0u16.to_le_bytes());
-                inode_stream.extend_from_slice(&INVALID_FRAG.to_le_bytes());
-            } else {
-                if node.size > u32::MAX as u64 {
-                    return Err(Error::LimitExceeded("squashfs: 파일이 너무 크다".into()));
-                }
-                inode_stream.extend_from_slice(&T_FILE.to_le_bytes());
-                inode_stream.extend_from_slice(&0o644u16.to_le_bytes());
-                inode_stream.extend_from_slice(&0u16.to_le_bytes());
-                inode_stream.extend_from_slice(&0u16.to_le_bytes());
-                inode_stream.extend_from_slice(&node.mtime.to_le_bytes());
-                inode_stream.extend_from_slice(&node.number.to_le_bytes());
-                inode_stream.extend_from_slice(&((data_start + node.rel_data_off) as u32).to_le_bytes());
-                inode_stream.extend_from_slice(&node.frag_idx.to_le_bytes());
-                inode_stream.extend_from_slice(&node.frag_off.to_le_bytes());
-                inode_stream.extend_from_slice(&(node.size as u32).to_le_bytes());
-                for block in &node.blocks {
-                    inode_stream.extend_from_slice(&block.to_le_bytes());
+        const INODE_TABLE_START: u64 = 96;
+        // 저장 블록 배치를 기준으로 초기 위치를 잡는다.
+        let stored_prefix = |stream_len: usize| -> Vec<u64> {
+            (0..stream_len.div_ceil(META_BLOCK)).map(|i| (i * (META_BLOCK + 2)) as u64).collect()
+        };
+        let stored_disk_len = |stream_len: usize| -> u64 {
+            stream_len as u64 + 2 * stream_len.div_ceil(META_BLOCK) as u64
+        };
+        let mut inode_prefix = stored_prefix(inode_stream_len);
+        let mut dir_prefix = stored_prefix(dir_stream_len);
+        let initial_data_start = INODE_TABLE_START
+            + stored_disk_len(inode_stream_len)
+            + stored_disk_len(dir_stream_len)
+            + frag_refs_len
+            + stored_disk_len(frag_stream_len)
+            + 14;
+        let mut frag_abs: Vec<u64> = frag_entries
+            .iter()
+            .map(|(rel, _)| initial_data_start + data_area.len() as u64 + rel)
+            .collect();
+        // 메타 블록 압축 배치를 고정점으로 찾는다. 참조값이 블록 크기를 바꾸므로 반복한다.
+        let mut compress_meta = true;
+        let mut inode_blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut dir_blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut frag_blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut directory_table_start = 0u64;
+        let mut fragment_table_start = 0u64;
+        let mut id_table_start = 0u64;
+        let mut data_start = 0u64;
+        let mut bytes_used = 0u64;
+        let mut converged = false;
+        for phase in 0..2 {
+            if phase == 1 {
+                // 압축 배치가 수렴하지 않으면 저장 배치로 되돌린다.
+                compress_meta = false;
+                inode_prefix = stored_prefix(inode_stream_len);
+                dir_prefix = stored_prefix(dir_stream_len);
+                let ds = INODE_TABLE_START
+                    + stored_disk_len(inode_stream_len)
+                    + stored_disk_len(dir_stream_len)
+                    + frag_refs_len
+                    + stored_disk_len(frag_stream_len)
+                    + 14;
+                for (entry, (rel, _)) in frag_abs.iter_mut().zip(frag_entries.iter()) {
+                    *entry = ds + data_area.len() as u64 + rel;
                 }
             }
-        }
-        // 디렉터리 아이노드의 시작 위치를 패치한다.
-        for (idx, node) in flat.iter().enumerate() {
-            if !node.is_dir {
-                continue;
+            for _iter in 0..16 {
+                // 디렉터리 흐름을 만든다.
+                let mut dir_stream: Vec<u8> = Vec::with_capacity(dir_stream_len);
+                for idx in 0..flat.len() {
+                    if !flat[idx].is_dir {
+                        continue;
+                    }
+                    for &child_idx in &flat[idx].children {
+                        let child = &flat[child_idx];
+                        dir_stream.extend_from_slice(&0u32.to_le_bytes());
+                        dir_stream.extend_from_slice(&meta_stream_blockpos(&inode_prefix, child.stream_off).to_le_bytes());
+                        dir_stream.extend_from_slice(&child.number.to_le_bytes());
+                        dir_stream.extend_from_slice(&((child.stream_off % META_BLOCK) as u16).to_le_bytes());
+                        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+                        dir_stream.extend_from_slice(&(if child.is_dir { T_DIR } else { T_FILE }).to_le_bytes());
+                        dir_stream.extend_from_slice(&((child.name.len() - 1) as u16).to_le_bytes());
+                        dir_stream.extend_from_slice(child.name.as_bytes());
+                    }
+                }
+                // 아이노드 흐름을 만든다.
+                let mut inode_stream: Vec<u8> = Vec::with_capacity(inode_stream_len);
+                for (idx, node) in flat.iter().enumerate() {
+                    if node.is_dir {
+                        let subdirs = node.children.iter().filter(|c| flat[**c].is_dir).count() as u32;
+                        let parent_no = if node.parent == usize::MAX { node.number } else { flat[node.parent].number };
+                        if plans[idx].is_ldir {
+                            inode_stream.extend_from_slice(&T_LDIR.to_le_bytes());
+                            inode_stream.extend_from_slice(&0o755u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&node.mtime.to_le_bytes());
+                            inode_stream.extend_from_slice(&node.number.to_le_bytes());
+                            inode_stream.extend_from_slice(&(subdirs + 2).to_le_bytes());
+                            inode_stream.extend_from_slice(&((plans[idx].listing_len + 3) as u32).to_le_bytes());
+                            inode_stream.extend_from_slice(&meta_stream_blockpos(&dir_prefix, dir_listing_off[idx]).to_le_bytes());
+                            inode_stream.extend_from_slice(&parent_no.to_le_bytes());
+                            inode_stream.extend_from_slice(&(plans[idx].indexes.len() as u16).to_le_bytes());
+                            inode_stream.extend_from_slice(&((dir_listing_off[idx] % META_BLOCK) as u16).to_le_bytes());
+                            inode_stream.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                            for (off, name) in &plans[idx].indexes {
+                                inode_stream.extend_from_slice(&(*off as u32).to_le_bytes());
+                                inode_stream.extend_from_slice(&meta_stream_blockpos(&dir_prefix, dir_listing_off[idx] + off).to_le_bytes());
+                                inode_stream.extend_from_slice(&((name.len() - 1) as u32).to_le_bytes());
+                                inode_stream.extend_from_slice(name.as_bytes());
+                            }
+                        } else {
+                            inode_stream.extend_from_slice(&T_DIR.to_le_bytes());
+                            inode_stream.extend_from_slice(&0o755u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                            inode_stream.extend_from_slice(&node.mtime.to_le_bytes());
+                            inode_stream.extend_from_slice(&node.number.to_le_bytes());
+                            inode_stream.extend_from_slice(&meta_stream_blockpos(&dir_prefix, dir_listing_off[idx]).to_le_bytes());
+                            inode_stream.extend_from_slice(&(subdirs + 2).to_le_bytes());
+                            inode_stream.extend_from_slice(&((plans[idx].listing_len + 3) as u16).to_le_bytes());
+                            inode_stream.extend_from_slice(&((dir_listing_off[idx] % META_BLOCK) as u16).to_le_bytes());
+                            inode_stream.extend_from_slice(&parent_no.to_le_bytes());
+                        }
+                    } else {
+                        if node.size > u32::MAX as u64 {
+                            return Err(Error::LimitExceeded("squashfs: 파일이 너무 크다".into()));
+                        }
+                        inode_stream.extend_from_slice(&T_FILE.to_le_bytes());
+                        inode_stream.extend_from_slice(&0o644u16.to_le_bytes());
+                        inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                        inode_stream.extend_from_slice(&0u16.to_le_bytes());
+                        inode_stream.extend_from_slice(&node.mtime.to_le_bytes());
+                        inode_stream.extend_from_slice(&node.number.to_le_bytes());
+                        inode_stream.extend_from_slice(&((data_start + node.rel_data_off) as u32).to_le_bytes());
+                        inode_stream.extend_from_slice(&node.frag_idx.to_le_bytes());
+                        inode_stream.extend_from_slice(&node.frag_off.to_le_bytes());
+                        inode_stream.extend_from_slice(&(node.size as u32).to_le_bytes());
+                        for block in &node.blocks {
+                            inode_stream.extend_from_slice(&block.to_le_bytes());
+                        }
+                    }
+                }
+                // 프래그먼트 표 흐름을 만든다.
+                let mut frag_stream = vec![0u8; frag_stream_len];
+                for (i, (_, field)) in frag_entries.iter().enumerate() {
+                    let off = i * 16;
+                    frag_stream[off..off + 8].copy_from_slice(&frag_abs[i].to_le_bytes());
+                    frag_stream[off + 8..off + 12].copy_from_slice(&field.to_le_bytes());
+                }
+                inode_blocks = meta_blocks(&inode_stream, codec_id, compress_meta)?;
+                dir_blocks = meta_blocks(&dir_stream, codec_id, compress_meta)?;
+                frag_blocks = meta_blocks(&frag_stream, codec_id, compress_meta)?;
+                let new_inode_prefix = meta_prefix(&inode_blocks);
+                let new_dir_prefix = meta_prefix(&dir_blocks);
+                directory_table_start = INODE_TABLE_START + meta_disk_len(&inode_blocks);
+                fragment_table_start = directory_table_start + meta_disk_len(&dir_blocks);
+                id_table_start = fragment_table_start + frag_refs_len + meta_disk_len(&frag_blocks);
+                data_start = id_table_start + 14;
+                bytes_used = data_start + data_area.len() as u64 + frag_area.len() as u64;
+                if bytes_used > u32::MAX as u64 {
+                    return Err(Error::LimitExceeded("squashfs: 이미지가 너무 크다".into()));
+                }
+                let new_frag_abs: Vec<u64> = frag_entries
+                    .iter()
+                    .map(|(rel, _)| data_start + data_area.len() as u64 + rel)
+                    .collect();
+                let stable = new_inode_prefix == inode_prefix && new_dir_prefix == dir_prefix && new_frag_abs == frag_abs;
+                inode_prefix = new_inode_prefix;
+                dir_prefix = new_dir_prefix;
+                frag_abs = new_frag_abs;
+                if stable {
+                    converged = true;
+                    break;
+                }
             }
-            let field = node.stream_off + 16;
-            let value = inode_block_pos(dir_listing_off[idx]);
-            inode_stream[field..field + 4].copy_from_slice(&value.to_le_bytes());
-            let field2 = node.stream_off + 26;
-            let within = (dir_listing_off[idx] % META_BLOCK) as u16;
-            inode_stream[field2..field2 + 2].copy_from_slice(&within.to_le_bytes());
+            if converged {
+                break;
+            }
         }
-
-        // 프래그먼트 표를 만든다. 시작 위치는 데이터 영역 뒤에 둔 프래그먼트 블록이다.
-        let mut frag_stream = vec![0u8; frag_entries.len() * 16];
-        for (i, (rel, field)) in frag_entries.iter().enumerate() {
-            let off = i * 16;
-            let start = data_start + data_area.len() as u64 + rel;
-            frag_stream[off..off + 8].copy_from_slice(&start.to_le_bytes());
-            frag_stream[off + 8..off + 12].copy_from_slice(&field.to_le_bytes());
-        }
-        let frag_disk = write_meta_table(&frag_stream);
+        // 프래그먼트 표 참조를 만든다. 항목은 파일 절대 위치이다.
+        let frag_prefix = meta_prefix(&frag_blocks);
         let mut frag_refs: Vec<u8> = Vec::new();
         for bi in 0..frag_ref_count {
-            let pos = fragment_table_start + frag_refs_len + (bi * (META_BLOCK + 2)) as u64;
+            let pos = fragment_table_start + frag_refs_len + frag_prefix.get(bi).copied().unwrap_or(0);
             frag_refs.extend_from_slice(&pos.to_le_bytes());
         }
-
-        let inode_disk = write_meta_table(&inode_stream);
-        let dir_disk = write_meta_table(&dir_stream);
-
         // 슈퍼블록을 만든다.
         let mut sb = vec![0u8; 96];
         sb[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -995,22 +1125,21 @@ impl ArchiveBackend for SquashfsBackend {
         sb[16..20].copy_from_slice(&(frag_entries.len() as u32).to_le_bytes());
         sb[20..22].copy_from_slice(&codec_id.to_le_bytes());
         sb[22..24].copy_from_slice(&12u16.to_le_bytes());
-        // 메타데이터 블록을 저장 형태로 쓰므로 저장 플래그를 함께 켠다.
         let flags = if frag_entries.is_empty() {
-            FLAG_UNCOMPRESSED_INODES | FLAG_NO_FRAGMENTS
+            FLAG_NO_FRAGMENTS
         } else {
-            FLAG_UNCOMPRESSED_INODES
+            0
         };
         sb[24..26].copy_from_slice(&flags.to_le_bytes());
         sb[26..28].copy_from_slice(&1u16.to_le_bytes());
         sb[28..30].copy_from_slice(&4u16.to_le_bytes());
         sb[30..32].copy_from_slice(&0u16.to_le_bytes());
-        let root_ref = seg_ref(flat[0].stream_off);
+        let root_ref = meta_ref_for(&inode_prefix, flat[0].stream_off);
         sb[32..40].copy_from_slice(&root_ref.to_le_bytes());
         sb[40..48].copy_from_slice(&bytes_used.to_le_bytes());
         sb[48..56].copy_from_slice(&id_table_start.to_le_bytes());
         sb[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
-        sb[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        sb[64..72].copy_from_slice(&INODE_TABLE_START.to_le_bytes());
         sb[72..80].copy_from_slice(&directory_table_start.to_le_bytes());
         sb[80..88].copy_from_slice(&fragment_table_start.to_le_bytes());
         sb[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -1018,11 +1147,11 @@ impl ArchiveBackend for SquashfsBackend {
         ensure_parent(output)?;
         let mut file = File::create(output)?;
         file.write_all(&sb)?;
-        file.write_all(&inode_disk)?;
-        file.write_all(&dir_disk)?;
+        file.write_all(&meta_bytes(&inode_blocks))?;
+        file.write_all(&meta_bytes(&dir_blocks))?;
         file.write_all(&frag_refs)?;
-        file.write_all(&frag_disk)?;
-        // ID 표 참조는 파일 절대 위치이다.
+        file.write_all(&meta_bytes(&frag_blocks))?;
+        // ID 표는 작은 저장 블록으로 둔다.
         file.write_all(&(id_table_start + 8).to_le_bytes())?;
         file.write_all(&((0x8000u16) | 4).to_le_bytes())?;
         file.write_all(&0u32.to_le_bytes())?;
@@ -1030,7 +1159,6 @@ impl ArchiveBackend for SquashfsBackend {
         file.write_all(&frag_area)?;
         Ok(())
     }
-
     fn extract(&self, archive: &Path, destination: &Path, options: &Options) -> Result<Vec<Entry>> {
         options.check_cancel()?;
         let data = std::fs::read(archive)?;
@@ -1127,6 +1255,35 @@ mod tests {
         SquashfsBackend.extract(&archive, &out_dir, &Options::default()).unwrap();
         for (name, data) in &expected {
             assert_eq!(&std::fs::read(out_dir.join(name)).unwrap(), data, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_big_dir_ldir_round_trip() {
+        let base = std::env::temp_dir().join(format!("bamarclib-squashfs-bigdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let in_dir = base.join("in");
+        let big = in_dir.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..600 {
+            std::fs::write(big.join(format!("file-{i:04}.txt")), format!("payload {i}\n")).unwrap();
+        }
+        std::fs::write(in_dir.join("hello.txt"), b"hello big dir").unwrap();
+        for method in [None, Some(ZipMethod::Zstd)] {
+            let archive = base.join(format!("test-{:?}.squashfs", method.is_some()));
+            let mut options = Options::default();
+            if let Some(m) = method {
+                options.method = m;
+            }
+            SquashfsBackend.create(&archive, &[in_dir.clone()], &options).unwrap();
+            let listed = SquashfsBackend.list(&archive, &Options::default()).unwrap();
+            assert!(listed.iter().any(|e| e.path.to_string_lossy() == "big/file-0599.txt"), "{method:?}");
+            let out_dir = base.join(format!("out-{:?}", method.is_some()));
+            SquashfsBackend.extract(&archive, &out_dir, &Options::default()).unwrap();
+            assert_eq!(std::fs::read(out_dir.join("big/file-0000.txt")).unwrap(), b"payload 0\n");
+            assert_eq!(std::fs::read(out_dir.join("big/file-0599.txt")).unwrap(), b"payload 599\n");
+            assert_eq!(std::fs::read(out_dir.join("hello.txt")).unwrap(), b"hello big dir");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
