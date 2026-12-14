@@ -1,33 +1,25 @@
-//! ZIP 읽기/쓰기. ZipCrypto(구식 암호)는 읽기만, AES-256 은 읽기·쓰기 모두 된다.
+//! ZIP 읽기/쓰기. 암호 방식은 선택할 수 있으며(ZIP 2.0 기본),
+//! AES-128/AES-256 도 쓸 수 있다.
+//!
+//! 실제 ZIP 처리와 암호화는 벤더링한 ziplib 엔진(bamarc-format)에 맡기고,
+//! 이 파일은 인코딩 재해석과 진행률/취소 같은 BamZip 쪽 정책을 얹는다.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
-use zip::result::ZipError;
-use zip::write::SimpleFileOptions;
-use zip::{AesMode, CompressionMethod, ZipArchive};
+use crate::datetime::NaiveDateTime;
+use ziplib::encryption::EncryptionMethod as EngineEncryption;
+use ziplib::format::zip::{ZipReader as EngineZipReader, ZipWriter as EngineZipWriter};
+use ziplib::{
+    CompressionLevel, CompressionMethod as EngineMethod, EntryKind, EntryMetadata, FileTimes,
+};
 
 use crate::archive::{ArchiveReader, ArchiveWriter, write_atomically};
 use crate::encoding::{decode_with, detect_archive_encoding};
-use crate::entry::{Entry, Progress, copy_mapped, copy_with_progress};
+use crate::entry::{Entry, Progress, ProgressReader, copy_mapped};
 use crate::error::{Error, Result};
-
-const UTF8_FLAG: u16 = 0x800;
-
-impl From<ZipError> for Error {
-    fn from(err: ZipError) -> Self {
-        match err {
-            ZipError::Io(e) => Error::from(e),
-            ZipError::InvalidPassword => Error::PasswordRequired("암호가 틀렸습니다.".into()),
-            ZipError::UnsupportedArchive(msg) if msg == ZipError::PASSWORD_REQUIRED => {
-                Error::PasswordRequired("암호가 필요합니다.".into())
-            }
-            other => Error::Archive(format!("ZIP 처리 오류: {other}")),
-        }
-    }
-}
+use crate::formats::Encryption;
 
 fn method_name(code: u16) -> String {
     match code {
@@ -40,6 +32,35 @@ fn method_name(code: u16) -> String {
         95 => "XZ".into(),
         98 => "PPMd".into(),
         other => format!("방식 {other}"),
+    }
+}
+
+/// 엔진 오류를 BamZip 오류로 바꾼다. 암호 관련 오류는 항목 경로를 붙인다.
+fn engine_error(err: ziplib::Error, path: &str, encrypted: bool) -> Error {
+    match err {
+        ziplib::Error::Io(e) => Error::from(e),
+        ziplib::Error::PasswordRequired => {
+            Error::PasswordRequired(format!("암호가 필요합니다: {path}"))
+        }
+        ziplib::Error::PasswordIncorrect
+        | ziplib::Error::ZipCryptoValidation
+        | ziplib::Error::AesAuthentication => {
+            let _ = encrypted;
+            Error::PasswordRequired(format!("암호가 틀렸습니다: {path}"))
+        }
+        other => Error::Archive(format!("ZIP 처리 오류: {other}")),
+    }
+}
+
+/// 쓰기 중 엔진 오류를 BamZip 오류로 바꾼다.
+fn write_engine_error(err: ziplib::Error) -> Error {
+    match err {
+        ziplib::Error::Io(e) => Error::from(e),
+        ziplib::Error::PasswordRequired => Error::PasswordRequired("암호가 필요합니다.".into()),
+        ziplib::Error::PasswordIncorrect
+        | ziplib::Error::ZipCryptoValidation
+        | ziplib::Error::AesAuthentication => Error::PasswordRequired("암호가 틀렸습니다.".into()),
+        other => Error::Archive(format!("ZIP 처리 오류: {other}")),
     }
 }
 
@@ -58,7 +79,7 @@ struct RawInfo {
 
 pub struct ZipReader {
     path: PathBuf,
-    archive: ZipArchive<BufReader<File>>,
+    archive: EngineZipReader<BufReader<File>>,
     password: Option<String>,
     encoding: String,
     raws: Vec<RawInfo>,
@@ -71,29 +92,27 @@ impl ZipReader {
     ];
 
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self> {
+        let password = password.filter(|p| !p.is_empty()).map(str::to_owned);
         let file = File::open(path)?;
-        let mut archive = ZipArchive::new(BufReader::new(file))
+        let mut archive = EngineZipReader::new(BufReader::new(file))
             .map_err(|e| Error::Archive(format!("ZIP 파일을 열 수 없습니다: {e}")))?;
+        if let Some(pw) = &password {
+            archive = archive.with_password(pw.as_bytes().to_vec());
+        }
 
-        let mut raws = Vec::with_capacity(archive.len());
-        for i in 0..archive.len() {
-            // raw 로 열면 암호 없이도 메타데이터를 읽을 수 있다.
-            let f = archive
-                .by_index_raw(i)
-                .map_err(|e| Error::Archive(format!("ZIP 항목을 읽을 수 없습니다: {e}")))?;
+        let mut raws = Vec::with_capacity(archive.entries().len());
+        for ce in archive.entries() {
             raws.push(RawInfo {
-                name: f.name_raw().to_vec(),
-                utf8: f.flags().as_u16() & UTF8_FLAG != 0,
-                size: f.size(),
-                compressed: f.compressed_size(),
-                mtime: f.last_modified().and_then(zip_to_naive),
-                dir_flag: f.is_dir(),
-                crc: f.crc32(),
-                encrypted: f.encrypted(),
-                // 규격상의 방식 번호(APPNOTE 4.4.5)가 필요한데, 숫자를 꺼내는 공개
-                // API 는 이것뿐이다. 지원하지 않는 방식도 번호로 보여 줄 수 있다.
-                #[allow(deprecated)]
-                method: f.compression().to_u16(),
+                name: ce.name_raw.clone(),
+                utf8: ce.utf8,
+                size: ce.meta.size,
+                compressed: ce.meta.compressed_size,
+                mtime: epoch_to_naive(ce.meta.times.mtime),
+                dir_flag: ce.is_dir || ce.meta.kind == EntryKind::Directory,
+                crc: ce.meta.crc32,
+                encrypted: ce.meta.encryption != EngineEncryption::None,
+                // 규격상의 방식 번호(APPNOTE 4.4.5). AES 항목도 실제 방식을 돌려준다.
+                method: ce.method_raw,
             });
         }
 
@@ -104,7 +123,7 @@ impl ZipReader {
         let mut reader = Self {
             path: path.to_path_buf(),
             archive,
-            password: password.filter(|p| !p.is_empty()).map(str::to_owned),
+            password,
             encoding,
             raws,
             entries: Vec::new(),
@@ -154,23 +173,15 @@ impl ZipReader {
     ) -> Result<T> {
         let path = entry.path.clone();
         let encrypted = entry.encrypted;
-        let mut member = if encrypted {
-            let Some(password) = self.password.as_deref() else {
-                return Err(Error::PasswordRequired(format!(
-                    "암호가 필요합니다: {path}"
-                )));
-            };
-            self.archive
-                .by_index_decrypt(entry.index, password.as_bytes())
-                .map_err(|e| match Error::from(e) {
-                    Error::PasswordRequired(_) => {
-                        Error::PasswordRequired(format!("암호가 틀렸습니다: {path}"))
-                    }
-                    other => other,
-                })?
-        } else {
-            self.archive.by_index(entry.index)?
-        };
+        if encrypted && self.password.is_none() {
+            return Err(Error::PasswordRequired(format!(
+                "암호가 필요합니다: {path}"
+            )));
+        }
+        let mut member = self
+            .archive
+            .entry_reader(entry.index)
+            .map_err(|e| engine_error(e, &path, encrypted))?;
 
         // 암호가 틀려도 검증 바이트를 우연히 통과할 수 있다(ZipCrypto 는 1/256).
         // 그러면 읽는 도중 CRC/HMAC 오류가 난다.
@@ -249,22 +260,102 @@ impl ArchiveReader for ZipReader {
     }
 }
 
+/// ZIP 압축 방식 (생성용 선택지).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZipCompression {
+    /// 압축 안 함.
+    Store,
+    /// Deflate (기본).
+    #[default]
+    Deflate,
+    /// BZip2.
+    Bzip2,
+    /// Zstandard (ZIP 확장 방식 93).
+    Zstd,
+    /// XZ (ZIP 확장 방식 95).
+    Xz,
+    /// PPMd.
+    Ppmd,
+}
+
+impl ZipCompression {
+    // Deflate64/LZMA 는 선택지에서 제외한다.
+    pub const ALL: [ZipCompression; 6] = [
+        ZipCompression::Store,
+        ZipCompression::Deflate,
+        ZipCompression::Bzip2,
+        ZipCompression::Zstd,
+        ZipCompression::Xz,
+        ZipCompression::Ppmd,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ZipCompression::Store => "저장 (압축 안 함)",
+            ZipCompression::Deflate => "Deflate",
+            ZipCompression::Bzip2 => "BZip2",
+            ZipCompression::Zstd => "Zstandard",
+            ZipCompression::Xz => "XZ",
+            ZipCompression::Ppmd => "PPMd",
+        }
+    }
+
+    fn compression_method(self) -> EngineMethod {
+        match self {
+            ZipCompression::Store => EngineMethod::Store,
+            ZipCompression::Deflate => EngineMethod::Deflate,
+            ZipCompression::Bzip2 => EngineMethod::BZip2,
+            ZipCompression::Zstd => EngineMethod::Zstd,
+            ZipCompression::Xz => EngineMethod::Xz,
+            ZipCompression::Ppmd => EngineMethod::Ppmd,
+        }
+    }
+}
+
 pub struct ZipWriter {
     path: PathBuf,
     level: i32,
     password: Option<String>,
+    cipher: Encryption,
+    method: ZipCompression,
+    volume_size: Option<u64>,
 }
 
 impl ZipWriter {
     /// level: 0 이면 저장만, 1~9 는 Deflate 강도.
-    /// 암호를 주면 AES-256 으로 암호화한다. 구식 ZipCrypto 는 수 초면
-    /// 뚫리는 방식이라 만들지 않는다.
+    /// 암호를 주면 AES-256 으로 암호화한다 (기존 동작 유지).
     pub fn new(path: &Path, level: i32, password: Option<&str>) -> Self {
+        Self::new_with_cipher(
+            path,
+            level,
+            password,
+            Encryption::Aes256,
+            ZipCompression::Deflate,
+        )
+    }
+
+    /// 암호 방식과 압축 방식을 지정해 만든다.
+    pub fn new_with_cipher(
+        path: &Path,
+        level: i32,
+        password: Option<&str>,
+        cipher: Encryption,
+        method: ZipCompression,
+    ) -> Self {
         Self {
             path: path.to_path_buf(),
             level,
             password: password.filter(|p| !p.is_empty()).map(str::to_owned),
+            cipher,
+            method,
+            volume_size: None,
         }
+    }
+
+    /// 분할 크기(바이트). 지정하면 완성 파일을 볼륨으로 나눈다.
+    pub fn volume_size(mut self, size: Option<u64>) -> Self {
+        self.volume_size = size.filter(|s| *s > 0);
+        self
     }
 }
 
@@ -285,17 +376,34 @@ impl ArchiveWriter for ZipWriter {
             .map(|(s, _)| file_size(s))
             .sum();
 
-        let base = if self.level <= 0 {
-            SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+        let method = if self.level <= 0 || self.method == ZipCompression::Store {
+            EngineMethod::Store
         } else {
-            SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated)
-                .compression_level(Some(i64::from(self.level.clamp(1, 9))))
+            self.method.compression_method()
         };
-        let password = self.password.as_deref();
+        let level = CompressionLevel::from_u8(self.level.clamp(1, 9) as u8);
+        let password = self.password.clone();
+        let encryption = if password.is_some() {
+            match self.cipher {
+                Encryption::Zip2 => EngineEncryption::ZipCrypto,
+                Encryption::Aes128 => EngineEncryption::Aes128,
+                Encryption::Aes192 => EngineEncryption::Aes192,
+                Encryption::Aes256 => EngineEncryption::Aes256,
+            }
+        } else {
+            EngineEncryption::None
+        };
 
         write_atomically(&self.path, |file| {
-            let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+            let mut zip = EngineZipWriter::new(BufWriter::new(file))
+                .map_err(write_engine_error)?
+                .method(method)
+                .level(level)
+                .encryption(encryption);
+            if let Some(pw) = &password {
+                zip = zip.password(pw.as_bytes().to_vec());
+            }
+
             for (src, arc) in items {
                 progress.check_cancel()?;
                 progress.set_current(arc);
@@ -303,31 +411,41 @@ impl ArchiveWriter for ZipWriter {
                 let meta = fs::metadata(src).map_err(|e| {
                     Error::Archive(format!("읽을 수 없는 파일입니다: {} ({e})", src.display()))
                 })?;
-                let options = base.last_modified_time(zip_time(&meta));
 
                 if meta.is_dir() {
-                    zip.add_directory(arc.trim_end_matches('/'), options.unix_permissions(0o755))?;
+                    // 엔진은 디렉터리 이름을 그대로 쓰므로 끝에 슬래시를 붙인다.
+                    let dir_name = format!("{}/", arc.trim_end_matches('/'));
+                    let mut entry_meta = EntryMetadata::directory(dir_name);
+                    entry_meta.times = FileTimes::new(zip_epoch(&meta));
+                    zip.write_stream(&entry_meta, &mut io::empty())
+                        .map_err(write_engine_error)?;
                     progress.advance(0, 1)?;
                     continue;
                 }
 
-                let mut options = options
-                    .unix_permissions(0o644)
-                    .large_file(meta.len() >= u64::from(u32::MAX));
-                if let Some(pw) = password {
-                    options = options.with_aes_encryption(AesMode::Aes256, pw);
-                }
-                let mut input = File::open(src).map_err(|e| {
+                let mut entry_meta = EntryMetadata::file(arc.as_str());
+                entry_meta.times = FileTimes::new(zip_epoch(&meta));
+                // 항목별 방식은 비워 둔다(Store). 엔진 작성기의 기본 방식을 쓴다.
+                let input = File::open(src).map_err(|e| {
                     Error::Archive(format!("읽을 수 없는 파일입니다: {} ({e})", src.display()))
                 })?;
-                zip.start_file(arc.as_str(), options)?;
-                copy_with_progress(&mut input, &mut zip, progress)?;
+                let mut reader = ProgressReader {
+                    inner: input,
+                    progress: &mut *progress,
+                };
+                zip.write_stream(&entry_meta, &mut reader)
+                    .map_err(write_engine_error)?;
                 progress.advance(0, 1)?;
             }
-            let mut out = zip.finish()?;
+            let mut out = zip.into_inner().map_err(write_engine_error)?;
             out.flush()?;
             Ok(())
-        })
+        })?;
+        if let Some(size) = self.volume_size {
+            ziplib::volume::split_file_named(&self.path, size, ziplib::Format::Zip)
+                .map_err(write_engine_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -335,38 +453,22 @@ fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn zip_to_naive(dt: zip::DateTime) -> Option<NaiveDateTime> {
-    NaiveDate::from_ymd_opt(
-        i32::from(dt.year()),
-        u32::from(dt.month()),
-        u32::from(dt.day()),
-    )?
-    .and_hms_opt(
-        u32::from(dt.hour()),
-        u32::from(dt.minute()),
-        u32::from(dt.second()),
-    )
+/// 엔진의 에포크 초값을 현지 벽시계 기준으로 되돌린다.
+///
+/// ZIP 의 DOS 시각은 벽시계인데 엔진은 UTC 로 변환하므로, 읽을 때는
+/// UTC 로 해석된 값을 그대로 벽시계로 보고, 쓸 때도 그 짝을 맞춘다.
+fn epoch_to_naive(secs: i64) -> Option<NaiveDateTime> {
+    if secs == 0 {
+        return None;
+    }
+    Some(NaiveDateTime::from_naive_timestamp(secs, 0))
 }
 
 /// 파일의 수정 시각을 ZIP 시각으로. ZIP 은 1980년 이전을 표현하지 못한다.
-fn zip_time(meta: &fs::Metadata) -> zip::DateTime {
-    let local: chrono::DateTime<chrono::Local> = meta
+fn zip_epoch(meta: &fs::Metadata) -> i64 {
+    let local: NaiveDateTime = meta
         .modified()
-        .map(chrono::DateTime::from)
-        .unwrap_or_else(|_| chrono::Local::now());
-    let year = local.year().clamp(1980, 2107) as u16;
-    let (month, day) = if local.year() < 1980 {
-        (1, 1)
-    } else {
-        (local.month() as u8, local.day() as u8)
-    };
-    zip::DateTime::from_date_and_time(
-        year,
-        month,
-        day,
-        local.hour() as u8,
-        local.minute() as u8,
-        local.second() as u8,
-    )
-    .unwrap_or_default()
+        .map(NaiveDateTime::from_system_time_local)
+        .unwrap_or_else(|_| NaiveDateTime::now_local());
+    local.naive_timestamp()
 }

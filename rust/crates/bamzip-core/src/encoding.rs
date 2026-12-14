@@ -9,8 +9,7 @@
 //! 인코딩 이름은 Python 판과 같은 문자열("utf-8", "cp949" ...)을 쓴다.
 //! 설정 파일과 UI 가 이 이름을 그대로 주고받는다.
 
-use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, WINDOWS_1252};
-use unicode_general_category::{GeneralCategory, get_general_category};
+use crate::encoding_tables::{BIG5_MULTI, BIG5_PAIRS, BIG5_SINGLES, CP932_PAIRS, CP932_SINGLES, CP949_PAIRS, CP949_SINGLES, GB18030_RANGES, GBK_PAIRS, GBK_SINGLES, WINDOWS1252};
 
 /// 우선순위 순서. 한국어 환경이므로 CP949 를 앞에 둔다.
 pub const CANDIDATES: &[&str] = &["utf-8", "cp949", "cp932", "gbk", "big5", "cp1252"];
@@ -34,16 +33,127 @@ pub fn display_name(encoding: &str) -> &str {
         .unwrap_or(encoding)
 }
 
-fn whatwg(encoding: &str) -> Option<&'static Encoding> {
-    // WHATWG 의 EUC-KR 은 실제로는 CP949(UHC) 이고, Shift_JIS 는 CP932 를 포함한다.
-    match encoding {
-        "cp949" | "euc-kr" | "uhc" => Some(EUC_KR),
-        "cp932" | "shift_jis" | "sjis" => Some(SHIFT_JIS),
-        "gbk" | "gb2312" | "cp936" => Some(GBK),
-        "big5" | "cp950" => Some(BIG5),
-        "cp1252" | "latin-1" => Some(WINDOWS_1252),
-        _ => None,
+/// 다중 바이트 인코딩의 바이트 범위와 변환표 묶음.
+struct MbSpec {
+    pairs: &'static [u64],
+    singles: &'static [(u8, u32)],
+    multi: &'static [(u32, &'static [u32])],
+    leads: &'static [(u8, u8)],
+    trails: &'static [(u8, u8)],
+    gb18030: bool,
+}
+
+const CP949_SPEC: MbSpec = MbSpec {
+    pairs: CP949_PAIRS,
+    singles: CP949_SINGLES,
+    multi: &[],
+    leads: &[(0x81, 0xFE)],
+    trails: &[(0x41, 0x7E), (0x80, 0xFE)],
+    gb18030: false,
+};
+
+const CP932_SPEC: MbSpec = MbSpec {
+    pairs: CP932_PAIRS,
+    singles: CP932_SINGLES,
+    multi: &[],
+    leads: &[(0x81, 0x9F), (0xE0, 0xFC)],
+    trails: &[(0x40, 0x7E), (0x80, 0xFC)],
+    gb18030: false,
+};
+
+const GBK_SPEC: MbSpec = MbSpec {
+    pairs: GBK_PAIRS,
+    singles: GBK_SINGLES,
+    multi: &[],
+    leads: &[(0x81, 0xFE)],
+    trails: &[(0x40, 0x7E), (0x80, 0xFE)],
+    gb18030: true,
+};
+
+const BIG5_SPEC: MbSpec = MbSpec {
+    pairs: BIG5_PAIRS,
+    singles: BIG5_SINGLES,
+    multi: BIG5_MULTI,
+    leads: &[(0x81, 0xFE)],
+    trails: &[(0x40, 0x7E), (0xA1, 0xFE)],
+    gb18030: false,
+};
+
+fn in_ranges(byte: u8, ranges: &[(u8, u8)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&byte))
+}
+
+/// packed(u64) 표에서 (lead<<8|trail) 키의 코드 포인트를 찾는다.
+fn lookup_pair(pairs: &[u64], key: u32) -> Option<u32> {
+    pairs
+        .binary_search_by_key(&((key as u64) << 21), |&packed| packed & !0x1F_FFFFu64)
+        .ok()
+        .map(|index| (pairs[index] & 0x1F_FFFF) as u32)
+}
+
+/// GB18030 네 바이트 선형 인덱스를 코드 포인트로 바꾼다.
+fn gb18030_lookup(index: u32) -> Option<u32> {
+    let slot = match GB18030_RANGES.binary_search_by_key(&index, |range| range.0) {
+        Ok(found) => found,
+        Err(0) => return None,
+        Err(insert_at) => insert_at - 1,
+    };
+    let (start, first, len) = GB18030_RANGES[slot];
+    if index < start + len {
+        Some(first + (index - start))
+    } else {
+        None
     }
+}
+
+fn decode_multibyte(raw: &[u8], spec: &MbSpec) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let byte = raw[i];
+        if byte < 0x80 {
+            out.push(byte as char);
+            i += 1;
+            continue;
+        }
+        if let Ok(slot) = spec.singles.binary_search_by_key(&byte, |&(b, _)| b) {
+            out.push(char::from_u32(spec.singles[slot].1)?);
+            i += 1;
+            continue;
+        }
+        if !in_ranges(byte, spec.leads) {
+            return None;
+        }
+        if spec.gb18030 && i + 1 < raw.len() && (0x30..=0x39).contains(&raw[i + 1]) {
+            if i + 3 >= raw.len()
+                || !(0x81..=0xFE).contains(&raw[i + 2])
+                || !(0x30..=0x39).contains(&raw[i + 3])
+            {
+                return None;
+            }
+            let index = (((byte as u32 - 0x81) * 10 + (raw[i + 1] as u32 - 0x30)) * 126
+                + (raw[i + 2] as u32 - 0x81))
+                * 10
+                + (raw[i + 3] as u32 - 0x30);
+            out.push(char::from_u32(gb18030_lookup(index)?)?);
+            i += 4;
+            continue;
+        }
+        let trail = *raw.get(i + 1)?;
+        if !in_ranges(trail, spec.trails) {
+            return None;
+        }
+        let key = ((byte as u32) << 8) | trail as u32;
+        if let Ok(slot) = spec.multi.binary_search_by_key(&key, |&(k, _)| k) {
+            for &cp in spec.multi[slot].1 {
+                out.push(char::from_u32(cp)?);
+            }
+        } else {
+            out.push(char::from_u32(lookup_pair(spec.pairs, key)?)?);
+        }
+        i += 2;
+    }
+    Some(out)
 }
 
 /// 엄격 디코딩. 해당 인코딩으로 풀리지 않는 바이트가 있으면 None.
@@ -54,9 +164,17 @@ pub fn decode_strict(raw: &[u8], encoding: &str) -> Option<String> {
         "ascii" => raw
             .is_ascii()
             .then(|| String::from_utf8_lossy(raw).into_owned()),
-        other => whatwg(other)?
-            .decode_without_bom_handling_and_without_replacement(raw)
-            .map(|cow| cow.into_owned()),
+        // WHATWG 의 EUC-KR 은 실제로는 CP949(UHC) 이고, Shift_JIS 는 CP932 를 포함한다.
+        "cp949" | "euc-kr" | "uhc" => decode_multibyte(raw, &CP949_SPEC),
+        "cp932" | "shift_jis" | "sjis" => decode_multibyte(raw, &CP932_SPEC),
+        "gbk" | "gb2312" | "cp936" => decode_multibyte(raw, &GBK_SPEC),
+        "big5" | "cp950" => decode_multibyte(raw, &BIG5_SPEC),
+        "cp1252" | "latin-1" => Some(
+            raw.iter()
+                .map(|&b| char::from_u32(WINDOWS1252[b as usize]).unwrap_or('\u{FFFD}'))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -107,6 +225,37 @@ fn is_cjk(ch: char) -> bool {
     CJK_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
 }
 
+/// 사용자 영역(Private Use) 문자인지.
+fn is_private_use(ch: char) -> bool {
+    matches!(ch as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// 유니코드 비문자로 취급되는 코드 포인트인지.
+fn is_noncharacter(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFE) == 0xFFFE
+}
+
+/// 제어 문자(Cc)나 형식 문자(Cf)인지. 점수 계산용 근사 판정이다.
+fn is_control_or_format(ch: char) -> bool {
+    let cp = ch as u32;
+    cp <= 0x1F
+        || (0x7F..=0x9F).contains(&cp)
+        || matches!(
+            cp,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF0..=0xFFFB
+        )
+}
+
 /// 파일명에 나올 리 없는 제어문자. 탭과 줄바꿈은 아래에서 따로 감점된다.
 fn is_bad_control(ch: char) -> bool {
     matches!(ch, '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f')
@@ -129,15 +278,12 @@ pub fn score_decoded(text: &str) -> f64 {
             1.0
         } else if matches!(ch, '\\' | '/' | ':') {
             0.5
+        } else if is_private_use(ch) || is_noncharacter(ch) {
+            -20.0
+        } else if is_control_or_format(ch) {
+            -10.0
         } else {
-            match get_general_category(ch) {
-                // 미할당 / 사용자영역 / 서로게이트
-                GeneralCategory::Unassigned
-                | GeneralCategory::PrivateUse
-                | GeneralCategory::Surrogate => -20.0,
-                GeneralCategory::Control | GeneralCategory::Format => -10.0,
-                _ => 0.2,
-            }
+            0.2
         };
     }
     if count == 0 {
@@ -223,10 +369,11 @@ mod tests {
 
     #[test]
     fn cp949_names_are_detected() {
-        let names: Vec<Vec<u8>> = ["한글파일.txt", "문서/보고서.hwp"]
-            .iter()
-            .map(|s| EUC_KR.encode(s).0.into_owned())
-            .collect();
+        // CP949 바이트를 그대로 적은 이름들이다.
+        let names: Vec<Vec<u8>> = vec![
+            vec![199, 209, 177, 219, 198, 196, 192, 207, 46, 116, 120, 116],
+            vec![185, 174, 188, 173, 47, 186, 184, 176, 237, 188, 173, 46, 104, 119, 112],
+        ];
         let enc = detect_archive_encoding(names.iter().map(Vec::as_slice));
         assert_eq!(enc, "cp949");
         assert_eq!(decode_with(&names[0], enc), "한글파일.txt");

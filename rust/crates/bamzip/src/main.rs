@@ -16,12 +16,14 @@
 mod cli;
 mod config;
 mod console;
+mod dialogs;
 mod gui;
 mod instance;
 mod jobs;
 mod notify;
 mod registry;
 mod regpath;
+mod winffi;
 
 use cli::Command;
 use bamzip_core::{APP_NAME, VERSION};

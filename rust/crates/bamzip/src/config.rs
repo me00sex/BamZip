@@ -9,8 +9,7 @@
 //! QSettings 는 bool 을 "true"/"false" 문자열로, 정수를 문자열이나 DWORD 로 쓴다.
 //! 읽을 때는 둘 다 받아 준다.
 
-use winreg::RegValue;
-use winreg::enums::{KEY_READ, RegType};
+use crate::regpath::{KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ};
 
 use crate::regpath;
 
@@ -49,11 +48,10 @@ fn default_of(key: &str) -> Option<&'static str> {
 }
 
 /// REG_SZ 든 REG_DWORD 든 문자열로 읽는다.
-fn decode(value: &RegValue) -> Option<String> {
-    match value.vtype {
-        RegType::REG_SZ | RegType::REG_EXPAND_SZ => {
-            let wide: Vec<u16> = value
-                .bytes
+fn decode(vtype: u32, bytes: &[u8]) -> Option<String> {
+    match vtype {
+        REG_SZ | REG_EXPAND_SZ => {
+            let wide: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -62,8 +60,8 @@ fn decode(value: &RegValue) -> Option<String> {
             let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
             Some(String::from_utf16_lossy(&wide[..end]))
         }
-        RegType::REG_DWORD if value.bytes.len() >= 4 => {
-            Some(u32::from_le_bytes(value.bytes[..4].try_into().ok()?).to_string())
+        REG_DWORD if bytes.len() >= 4 => {
+            Some(u32::from_le_bytes(bytes[..4].try_into().ok()?).to_string())
         }
         _ => None,
     }
@@ -72,10 +70,10 @@ fn decode(value: &RegValue) -> Option<String> {
 pub fn get(key: &str) -> String {
     let (group, name) = split(key);
     regpath::hkcu()
-        .open_subkey_with_flags(subkey(group), KEY_READ)
+        .open_subkey(&subkey(group), KEY_READ)
         .ok()
-        .and_then(|k| k.get_raw_value(name).ok())
-        .and_then(|v| decode(&v))
+        .and_then(|k| k.get_raw(name).ok())
+        .and_then(|(vtype, bytes)| decode(vtype, &bytes))
         .or_else(|| default_of(key).map(str::to_owned))
         .unwrap_or_default()
 }
@@ -98,8 +96,8 @@ pub fn get_int(key: &str) -> i32 {
 
 pub fn set(key: &str, value: &str) -> std::io::Result<()> {
     let (group, name) = split(key);
-    let (k, _) = regpath::hkcu().create_subkey(subkey(group))?;
-    k.set_value(name, &value)
+    let k = regpath::hkcu().create_subkey(&subkey(group))?;
+    k.set_value(name, value)
 }
 
 #[cfg(test)]
@@ -108,19 +106,13 @@ mod tests {
 
     #[test]
     fn decodes_both_forms() {
-        let sz = RegValue {
-            vtype: RegType::REG_SZ,
-            bytes: "rename\0"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-        };
-        assert_eq!(decode(&sz).as_deref(), Some("rename"));
-        let dword = RegValue {
-            vtype: RegType::REG_DWORD,
-            bytes: 9u32.to_le_bytes().to_vec().into(),
-        };
-        assert_eq!(decode(&dword).as_deref(), Some("9"));
+        let sz: Vec<u8> = "rename\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode(REG_SZ, &sz).as_deref(), Some("rename"));
+        let dword = 9u32.to_le_bytes();
+        assert_eq!(decode(REG_DWORD, &dword).as_deref(), Some("9"));
     }
 
     #[test]

@@ -23,8 +23,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use winreg::RegKey;
-use winreg::enums::{KEY_READ, KEY_WRITE};
+use crate::regpath::{KEY_READ, KEY_WRITE, RegKey};
 
 use bamzip_core::APP_NAME;
 
@@ -95,7 +94,7 @@ const EXTRACT_ITEMS: &[(&str, &str, &str)] = &[
 ];
 
 const COMPRESS_ITEMS: &[(&str, &str, &str, &str)] = &[
-    ("01dialog", "압축하기...(&A)", "--compress \"%1\"", "zip"),
+    ("01dialog", "밤집으로 압축하기...(&A)", "--compress \"%1\"", "zip"),
     ("02zip", "ZIP 으로 압축(&Z)", "--compress-zip \"%1\"", "zip"),
     (
         "03tgz",
@@ -158,21 +157,21 @@ fn icon(name: &str) -> String {
 // ---------------------------------------------------------------- 저수준 유틸
 
 fn set(path: &str, name: &str, value: &str) -> io::Result<()> {
-    let (key, _) = regpath::hkcu().create_subkey(regpath::path(path))?;
-    key.set_value(name, &value)
+    let key = regpath::hkcu().create_subkey(&regpath::path(path))?;
+    key.set_value(name, value)
 }
 
 fn get(path: &str, name: &str) -> Option<String> {
     regpath::hkcu()
-        .open_subkey_with_flags(regpath::path(path), KEY_READ)
+        .open_subkey(&regpath::path(path), KEY_READ)
         .ok()?
-        .get_value::<String, _>(name)
+        .get_string(name)
         .ok()
 }
 
 fn open_writable(path: &str) -> Option<RegKey> {
     regpath::hkcu()
-        .open_subkey_with_flags(regpath::path(path), KEY_READ | KEY_WRITE)
+        .open_subkey(&regpath::path(path), KEY_READ | KEY_WRITE)
         .ok()
 }
 
@@ -184,12 +183,12 @@ fn delete_value(path: &str, name: &str) {
 
 /// 키와 하위 키를 전부 지운다. 없으면 조용히 넘어간다.
 fn delete_tree(path: &str) {
-    let _ = regpath::hkcu().delete_subkey_all(regpath::path(path));
+    let _ = regpath::hkcu().delete_subkey_all(&regpath::path(path));
 }
 
 fn key_exists(path: &str) -> bool {
     regpath::hkcu()
-        .open_subkey_with_flags(regpath::path(path), KEY_READ)
+        .open_subkey(&regpath::path(path), KEY_READ)
         .is_ok()
 }
 
@@ -207,13 +206,11 @@ fn notify_shell() {
     if regpath::sandbox().is_some() {
         return;
     }
-    use windows_sys::Win32::UI::Shell::{
-        SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHCNF_IDLIST, SHChangeNotify,
-    };
+    use crate::winffi::{SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHCNF_IDLIST, SHChangeNotify};
     // SAFETY: 포인터 인자는 SHCNE_ASSOCCHANGED 에서 쓰이지 않으므로 null 이어도 된다.
     unsafe {
         SHChangeNotify(
-            SHCNE_ASSOCCHANGED as i32,
+            SHCNE_ASSOCCHANGED,
             SHCNF_IDLIST | SHCNF_FLUSHNOWAIT,
             std::ptr::null(),
             std::ptr::null(),
@@ -251,8 +248,8 @@ fn progid_exists(id: &str) -> bool {
     if key_exists(&format!(r"{CLASSES}\{id}")) {
         return true;
     }
-    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(format!(r"Software\Classes\{id}"), KEY_READ)
+    regpath::hklm()
+        .open_subkey(&format!(r"Software\Classes\{id}"), KEY_READ)
         .is_ok()
 }
 
@@ -376,7 +373,7 @@ fn install_extract_menu(shell_path: &str) -> io::Result<()> {
 /// 압축하기 계단식 메뉴.
 fn install_compress_menu(shell_path: &str) -> io::Result<()> {
     let root = format!(r"{shell_path}\{APP_NAME}.compress");
-    set(&root, "MUIVerb", &format!("{APP_NAME} 으로 압축"))?;
+    set(&root, "MUIVerb", "밤집으로 압축")?;
     set(&root, "Icon", &icon("zip"))?;
     set(&root, "SubCommands", "")?;
     set(&root, "MultiSelectModel", "Player")?;

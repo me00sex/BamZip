@@ -12,8 +12,7 @@ use std::io::Write;
 
 #[cfg(windows)]
 fn handle_valid(kind: u32) -> bool {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Console::GetStdHandle;
+    use crate::winffi::{GetStdHandle, INVALID_HANDLE_VALUE};
     // SAFETY: 표준 핸들 조회는 부작용이 없다.
     let handle = unsafe { GetStdHandle(kind) };
     !handle.is_null() && handle != INVALID_HANDLE_VALUE
@@ -35,9 +34,7 @@ pub fn is_redirected() -> bool {
 pub fn attach() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, STD_OUTPUT_HANDLE,
-        };
+        use crate::winffi::{ATTACH_PARENT_PROCESS, AttachConsole, STD_OUTPUT_HANDLE};
         if handle_valid(STD_OUTPUT_HANDLE) {
             REDIRECTED.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
@@ -54,7 +51,7 @@ pub fn attach() {
 pub fn has_output() -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
+        use crate::winffi::STD_ERROR_HANDLE;
         handle_valid(STD_ERROR_HANDLE)
     }
     #[cfg(not(windows))]

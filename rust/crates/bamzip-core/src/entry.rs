@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::NaiveDateTime;
+use crate::datetime::NaiveDateTime;
 
 use crate::error::{Error, Result, cancelled, io_cancelled};
 
@@ -287,11 +287,87 @@ impl<R: Read> Read for ProgressReader<'_, R> {
 pub(crate) fn apply_mtime(path: &Path, mtime: Option<NaiveDateTime>) {
     let Some(mtime) = mtime else { return };
     // 아카이브의 시각은 대개 현지 시각이다 (ZIP 의 DOS 시각이 그렇다).
-    let local = match mtime.and_local_timezone(chrono::Local) {
-        chrono::LocalResult::Single(t) => t,
-        chrono::LocalResult::Ambiguous(t, _) => t,
-        chrono::LocalResult::None => return,
-    };
-    let ft = filetime::FileTime::from_unix_time(local.timestamp(), 0);
-    let _ = filetime::set_file_times(path, ft, ft);
+    set_file_times(path, mtime.to_unix_local());
 }
+
+/// 접근·수정 시각을 에포크 초값으로 맞추는 운영체제별 구현이다.
+#[cfg(windows)]
+fn set_file_times(path: &Path, secs: i64) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    unsafe extern "system" {
+        fn SetFileTime(
+            handle: *mut c_void,
+            creation: *const FileTime,
+            access: *const FileTime,
+            write: *const FileTime,
+        ) -> i32;
+    }
+
+    // 1601년 이후 100나노초 단위 틱으로 바꾼다.
+    let ticks = ((secs as i128 + 11_644_473_600) * 10_000_000).clamp(0, u64::MAX as i128) as u64;
+    let ft = FileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    unsafe {
+        SetFileTime(
+            file.as_raw_handle() as *mut c_void,
+            std::ptr::null(),
+            &ft,
+            &ft,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn set_file_times(path: &Path, secs: i64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn utimensat(
+            dirfd: i32,
+            path: *const u8,
+            times: *const Timespec,
+            flags: i32,
+        ) -> i32;
+    }
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let pair = [
+        Timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+        Timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+    ];
+    unsafe {
+        // AT_FDCWD
+        utimensat(-100, cpath.as_ptr() as *const u8, pair.as_ptr(), 0);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn set_file_times(_path: &Path, _secs: i64) {}

@@ -1,5 +1,6 @@
 //! 압축 해제 시 경로 탈출(Zip Slip) 방지 및 경로 유틸.
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,19 @@ pub fn safe_components(member: &str) -> Vec<String> {
     parts
 }
 
+/// 경로를 절대경로로 만들고 Windows의 `\\?\` 접두사를 벗긴다.
+pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let resolved = fs::canonicalize(path)?;
+    let text = resolved.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Ok(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return Ok(PathBuf::from(rest.to_owned()));
+    }
+    Ok(resolved)
+}
+
 /// 아카이브 내부 경로를 base 아래로만 떨어지도록 붙인다.
 pub fn safe_join(base: &Path, member: &str) -> Result<PathBuf> {
     let base = std::path::absolute(base)?;
@@ -70,11 +84,11 @@ pub fn safe_join(base: &Path, member: &str) -> Result<PathBuf> {
 
     // 이미 있는 폴더가 심볼릭 링크(정션)라면 여전히 밖으로 샐 수 있다.
     // 실제로 존재하는 가장 깊은 조상을 따라가 base 안인지 확인한다.
-    if let Ok(real_base) = dunce::canonicalize(&base) {
+    if let Ok(real_base) = canonicalize(&base) {
         let mut probe = result.clone();
         while probe.starts_with(&base) && probe != base {
             if probe.symlink_metadata().is_ok() {
-                let real = dunce::canonicalize(&probe).unwrap_or_else(|_| probe.clone());
+                let real = canonicalize(&probe).unwrap_or_else(|_| probe.clone());
                 if !real.starts_with(&real_base) {
                     return Err(Error::Archive(format!(
                         "안전하지 않은 경로입니다: {member}"

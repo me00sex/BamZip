@@ -319,10 +319,20 @@ pub struct BamArcWriter {
     password: Option<String>,
     level: i32,
     format: bamarc::Format,
+    volume_size: Option<u64>,
 }
 
 impl BamArcWriter {
     pub fn new(output: &Path, level: i32, password: Option<&str>) -> Result<Self> {
+        Self::new_with_volume(output, level, password, None)
+    }
+
+    pub fn new_with_volume(
+        output: &Path,
+        level: i32,
+        password: Option<&str>,
+        volume_size: Option<u64>,
+    ) -> Result<Self> {
         let mut format = bamarc::BamArc::format_from_path(output);
         // `.sfx` is a BamZip-side alias for the SFX executable format.
         let lower = output.to_string_lossy().to_lowercase();
@@ -337,6 +347,7 @@ impl BamArcWriter {
             password: password.filter(|p| !p.is_empty()).map(str::to_owned),
             level,
             format,
+            volume_size: volume_size.filter(|s| *s > 0),
         })
     }
 }
@@ -356,6 +367,25 @@ impl ArchiveWriter for BamArcWriter {
             bamarc::Format::Zstd => "ZSTD",
             bamarc::Format::Wim => "WIM",
             bamarc::Format::Sfx => "SFX",
+            bamarc::Format::Rar => "RAR",
+            bamarc::Format::Egg => "EGG",
+            bamarc::Format::Arj => "ARJ",
+            bamarc::Format::Lzh => "LZH",
+            bamarc::Format::Cab => "CAB",
+            bamarc::Format::Iso => "ISO",
+            bamarc::Format::Deb => "DEB",
+            bamarc::Format::Rpm => "RPM",
+            bamarc::Format::Msi => "MSI",
+            bamarc::Format::Nsis => "NSIS",
+            bamarc::Format::Udf => "UDF",
+            bamarc::Format::Img => "IMG",
+            bamarc::Format::Asar => "ASAR",
+            bamarc::Format::Cpio => "CPIO",
+            bamarc::Format::Lz4 => "LZ4",
+            bamarc::Format::Lz5 => "LZ5",
+            bamarc::Format::Lizard => "Lizard",
+            bamarc::Format::Brotli => "Brotli",
+            bamarc::Format::Lzma => "LZMA",
             _ => "기타",
         }
     }
@@ -420,6 +450,11 @@ impl ArchiveWriter for BamArcWriter {
                 | bamarc::Format::Bzip2
                 | bamarc::Format::Xz
                 | bamarc::Format::Zstd
+                | bamarc::Format::Lz4
+                | bamarc::Format::Lz5
+                | bamarc::Format::Lizard
+                | bamarc::Format::Brotli
+                | bamarc::Format::Lzma
         );
         let input_path: PathBuf = if single_stream {
             let files: Vec<&(PathBuf, String)> = items.iter().filter(|(src, _)| src.is_file()).collect();
@@ -445,6 +480,11 @@ impl ArchiveWriter for BamArcWriter {
             if matches!(self.format, bamarc::Format::Zip) && password.is_some() {
                 opts.cipher = Some(bamarc::Cipher::Aes256);
             }
+            if let Some(bytes) = self.volume_size {
+                if !matches!(self.format, bamarc::Format::Sfx) {
+                    opts.volume = Some(bamarc::Volume { bytes });
+                }
+            }
             bamarc::BamArc::create(&tmp_output)?
                 .options(opts)
                 .add_path(&input_path)?
@@ -454,9 +494,28 @@ impl ArchiveWriter for BamArcWriter {
         if let Some(parent) = self.output.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(&tmp_output, &self.output)
-            .or_else(|_| fs::copy(&tmp_output, &self.output).map(|_| ()))
-            .map_err(Error::from)?;
+        // 본편과 분할 볼륨을 모두 출력 폴더로 옮긴다.
+        let out_dir = self
+            .output
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut moved: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&tmp_root.0)? {
+            let entry = entry?;
+            let src = entry.path();
+            if !src.is_file() {
+                continue;
+            }
+            let dest = out_dir.join(entry.file_name());
+            fs::rename(&src, &dest).or_else(|_| fs::copy(&src, &dest).map(|_| ()))?;
+            moved.push(dest);
+        }
+        if !moved.iter().any(|p| p == &self.output) {
+            return Err(Error::Archive(
+                "만든 아카이브를 찾을 수 없습니다.".into(),
+            ));
+        }
         Ok(())
     }
 }

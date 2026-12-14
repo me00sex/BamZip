@@ -36,7 +36,7 @@ pub fn show(kind: Kind, title: &str, message: &str) {
 
 #[cfg(windows)]
 fn message_box(kind: Kind, title: &str, message: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use crate::winffi::{
         MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
         MessageBoxW,
     };
@@ -68,8 +68,7 @@ fn message_box(_kind: Kind, title: &str, message: &str) {
 /// 연결된 프로그램으로 연다 (파일, 또는 ms-settings: 같은 주소).
 pub fn shell_open(target: &std::ffi::OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use crate::winffi::{SW_SHOWNORMAL, ShellExecuteW};
     let file: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
     // SAFETY: 문자열은 모두 null 로 끝나고 호출이 끝날 때까지 살아 있다.

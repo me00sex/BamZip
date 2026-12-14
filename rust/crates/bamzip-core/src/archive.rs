@@ -282,13 +282,34 @@ pub fn common_root(entries: &[Entry]) -> String {
     root.to_owned()
 }
 
+/// 폴더 안을 파일명 순으로 재귀해 (절대경로, 아카이브 내부 경로) 쌍을 쌓는다.
+fn walk_dir_sorted(dir: &Path, arc_prefix: &str, items: &mut Vec<(PathBuf, String)>) {
+    let Ok(reader) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = reader.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let sub = entry.path();
+        let arc = format!(
+            "{arc_prefix}/{}",
+            entry.file_name().to_string_lossy()
+        );
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        items.push((sub.clone(), arc.clone()));
+        if is_dir {
+            walk_dir_sorted(&sub, &arc, items);
+        }
+    }
+}
+
 /// 입력 경로들을 (절대경로, 아카이브 내부 경로) 쌍으로 펼친다.
 ///
 /// 폴더는 재귀적으로 들어가고, 각 입력의 이름이 아카이브 최상위가 된다.
 pub fn walk_inputs<P: AsRef<Path>>(paths: &[P]) -> Vec<(PathBuf, String)> {
     let mut items = Vec::new();
     for raw in paths {
-        let path = match dunce::canonicalize(raw.as_ref()) {
+        let path = match crate::path_safety::canonicalize(raw.as_ref()) {
             Ok(p) => p,
             Err(_) => continue, // 없는 경로
         };
@@ -299,18 +320,7 @@ pub fn walk_inputs<P: AsRef<Path>>(paths: &[P]) -> Vec<(PathBuf, String)> {
 
         if path.is_dir() {
             items.push((path.clone(), name.clone()));
-            let walker = walkdir::WalkDir::new(&path)
-                .min_depth(1)
-                .sort_by_file_name();
-            for sub in walker.into_iter().filter_map(|e| e.ok()) {
-                let rel = sub.path().strip_prefix(&path).unwrap_or(sub.path());
-                let mut arc = name.clone();
-                for comp in rel.components() {
-                    arc.push('/');
-                    arc.push_str(&comp.as_os_str().to_string_lossy());
-                }
-                items.push((sub.into_path(), arc));
-            }
+            walk_dir_sorted(&path, &name, &mut items);
         } else {
             items.push((path, name));
         }

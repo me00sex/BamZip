@@ -95,9 +95,70 @@ END
 
     let rc_path = out.join("bamzip.rc");
     fs::write(&rc_path, rc).unwrap();
-    embed_resource::compile(&rc_path, embed_resource::NONE)
-        .manifest_required()
-        .unwrap();
+    compile_resource(&rc_path, &out);
+}
+
+/// rc.exe로 리소스를 컴파일해 링커에 넘긴다 (embed-resource 대체).
+fn compile_resource(rc_path: &std::path::Path, out: &std::path::Path) {
+    let rc_exe = find_rc_exe().expect("rc.exe를 찾을 수 없습니다 (Windows SDK 필요)");
+    let res_path = out.join("bamzip.res");
+    let mut command = std::process::Command::new(&rc_exe);
+    // winver.h 같은 SDK 헤더를 찾도록 포함 경로를 붙인다.
+    if let Some(kits_root) = rc_exe
+        .parent()
+        .and_then(|arch| arch.parent())
+        .and_then(|version| version.parent())
+        .and_then(|bin| bin.parent())
+    {
+        if let Some(version) = rc_exe
+            .parent()
+            .and_then(|arch| arch.parent())
+            .and_then(|version| version.file_name())
+        {
+            for sub in ["um", "shared", "ucrt"] {
+                let include = kits_root
+                    .join("Include")
+                    .join(version)
+                    .join(sub);
+                if include.is_dir() {
+                    command.arg("/I").arg(include);
+                }
+            }
+        }
+    }
+    let status = command
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(rc_path)
+        .status()
+        .expect("rc.exe 실행에 실패했습니다");
+    assert!(status.success(), "rc.exe 컴파일에 실패했습니다");
+    println!("cargo:rustc-link-arg={}", res_path.display());
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(paths) = env::var("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Ok(root) = env::var(key) else { continue };
+        let kits = PathBuf::from(root).join("Windows Kits").join("10").join("bin");
+        let Ok(entries) = fs::read_dir(&kits) else { continue };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("x64").join("rc.exe");
+            if candidate.is_file() {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
 }
 
 /// `..` 를 걷어낸 절대 경로. rc.exe 는 `\\?\` 접두사를 읽지 못한다.

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText};
 use bamzip_core::{
-    ConflictAction, WRITABLE_FORMATS, default_extension, format_size, strip_archive_suffix,
+    ConflictAction, Encryption, WRITABLE_FORMATS, ZipCompression, default_extension, format_size,
+    strip_archive_suffix,
 };
 
 use super::widgets::{Icons, Notice, elide, folder_icon, muted};
@@ -79,6 +80,9 @@ pub struct CompressForm {
     password: String,
     password2: String,
     show_password: bool,
+    volume_mb: String,
+    cipher: Encryption,
+    zip_method: ZipCompression,
     /// 덮어쓰기 확인 중
     confirm_overwrite: bool,
     problem: Option<Notice>,
@@ -96,6 +100,20 @@ impl CompressForm {
             .iter()
             .position(|(v, _, _)| *v == saved_level)
             .unwrap_or(3);
+        let cipher = match config::get("compress/cipher").as_str() {
+            "aes256" => Encryption::Aes256,
+            "aes192" => Encryption::Aes192,
+            "aes128" => Encryption::Aes128,
+            _ => Encryption::Zip2,
+        };
+        let zip_method = match config::get("compress/zipmethod").as_str() {
+            "store" => ZipCompression::Store,
+            "bzip2" => ZipCompression::Bzip2,
+            "zstd" => ZipCompression::Zstd,
+            "xz" => ZipCompression::Xz,
+            "ppmd" => ZipCompression::Ppmd,
+            _ => ZipCompression::Deflate,
+        };
         let mut form = Self {
             sources: Vec::new(),
             selected: None,
@@ -106,6 +124,9 @@ impl CompressForm {
             password: String::new(),
             password2: String::new(),
             show_password: false,
+            volume_mb: config::get("compress/volume_mb"),
+            cipher,
+            zip_method,
             confirm_overwrite: false,
             problem: None,
         };
@@ -119,6 +140,14 @@ impl CompressForm {
 
     fn is_zip(&self) -> bool {
         self.format_key() == "zip"
+    }
+
+    fn is_sevenz(&self) -> bool {
+        self.format_key() == "7z"
+    }
+
+    fn password_format(&self) -> bool {
+        self.is_zip() || self.is_sevenz()
     }
 
     fn append(&mut self, paths: Vec<PathBuf>) {
@@ -175,7 +204,7 @@ impl CompressForm {
     }
 
     fn mismatch(&self) -> bool {
-        self.is_zip() && !self.password.is_empty() && self.password != self.password2
+        self.password_format() && !self.password.is_empty() && self.password != self.password2
     }
 
     /// 확인을 눌렀을 때의 검사. 통과하면 작업을 돌려준다.
@@ -212,16 +241,56 @@ impl CompressForm {
             return None;
         }
 
+        let volume_size = match self.volume_mb.trim() {
+            "" | "0" => None,
+            text => match text.parse::<u64>() {
+                Ok(0) => None,
+                Ok(mb) => Some(mb * 1024 * 1024),
+                Err(_) => {
+                    self.problem = Some(Notice::new(
+                        Kind::Warning,
+                        "분할 크기",
+                        "분할 크기를 MB 단위 정수로 적어 주세요. (0이면 분할하지 않습니다.)",
+                    ));
+                    return None;
+                }
+            },
+        };
+        let _ = config::set("compress/volume_mb", self.volume_mb.trim());
         let level = LEVELS[self.level].0;
         let _ = config::set("compress/format", self.format_key());
         let _ = config::set("compress/level", &level.to_string());
+        let _ = config::set(
+            "compress/cipher",
+            match self.cipher {
+                Encryption::Zip2 => "zip2",
+                Encryption::Aes256 => "aes256",
+                Encryption::Aes192 => "aes192",
+                Encryption::Aes128 => "aes128",
+            },
+        );
+        let _ = config::set(
+            "compress/zipmethod",
+            match self.zip_method {
+                ZipCompression::Store => "store",
+                ZipCompression::Deflate => "deflate",
+                ZipCompression::Bzip2 => "bzip2",
+                ZipCompression::Zstd => "zstd",
+                ZipCompression::Xz => "xz",
+                ZipCompression::Ppmd => "ppmd",
+            },
+        );
         remember_dir("compress", &target);
 
         Some(Job::Compress {
             sources: self.sources.clone(),
             target: CompressTarget::Exact(target),
             level,
-            password: (self.is_zip() && !self.password.is_empty()).then(|| self.password.clone()),
+            password: (self.password_format() && !self.password.is_empty())
+                .then(|| self.password.clone()),
+            cipher: self.cipher,
+            zip_method: self.zip_method,
+            volume_size,
         })
     }
 
@@ -328,7 +397,7 @@ impl CompressForm {
                     .add(egui::Button::new("파일 추가...").min_size(width))
                     .clicked()
                 {
-                    let mut dialog = rfd::FileDialog::new().set_title("압축할 파일 선택");
+                    let mut dialog = crate::dialogs::FileDialog::new().set_title("압축할 파일 선택");
                     if let Some(dir) = self.start_dir() {
                         dialog = dialog.set_directory(dir);
                     }
@@ -340,7 +409,7 @@ impl CompressForm {
                     .add(egui::Button::new("폴더 추가...").min_size(width))
                     .clicked()
                 {
-                    let mut dialog = rfd::FileDialog::new().set_title("압축할 폴더 선택");
+                    let mut dialog = crate::dialogs::FileDialog::new().set_title("압축할 폴더 선택");
                     if let Some(dir) = self.start_dir() {
                         dialog = dialog.set_directory(dir);
                     }
@@ -373,7 +442,7 @@ impl CompressForm {
             if ui.button("찾아보기...").clicked() {
                 let ext = default_extension(self.format_key());
                 let current = PathBuf::from(self.target.trim());
-                let mut dialog = rfd::FileDialog::new()
+                let mut dialog = crate::dialogs::FileDialog::new()
                     .set_title("저장할 위치")
                     .add_filter("압축 파일", &[ext.rsplit('.').next().unwrap_or("zip")]);
                 if let Some(dir) = current.parent().filter(|d| d.is_dir()) {
@@ -403,8 +472,20 @@ impl CompressForm {
             self.target = swap_extension(self.target.trim(), default_extension(self.format_key()));
         }
 
+        field(ui, "분할 크기 (MB)", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.volume_mb)
+                    .hint_text("0이면 분할하지 않음")
+                    .desired_width(120.0),
+            );
+            ui.label(muted("비워 두면 나누지 않습니다"));
+        });
+
         field(ui, "압축 강도", |ui| {
-            ui.add(egui::Slider::new(&mut self.level, 0..=LEVELS.len() - 1).show_value(false));
+            ui.add_enabled(
+                !(self.is_zip() && self.zip_method == ZipCompression::Store),
+                egui::Slider::new(&mut self.level, 0..=LEVELS.len() - 1).show_value(false),
+            );
             let (_, name, hint) = LEVELS[self.level];
             ui.label(name);
             if !hint.is_empty() {
@@ -412,14 +493,14 @@ impl CompressForm {
             }
         });
 
-        let zip = self.is_zip();
-        if !zip {
+        let pw_format = self.password_format();
+        if !pw_format {
             self.password.clear();
             self.password2.clear();
         }
         field(ui, "암호", |ui| {
             ui.add_enabled(
-                zip,
+                pw_format,
                 egui::TextEdit::singleline(&mut self.password)
                     .password(!self.show_password)
                     .hint_text("비워 두면 암호를 걸지 않습니다")
@@ -428,26 +509,55 @@ impl CompressForm {
         });
         field(ui, "암호 확인", |ui| {
             ui.add_enabled(
-                zip,
+                pw_format,
                 egui::TextEdit::singleline(&mut self.password2)
                     .password(!self.show_password)
                     .hint_text("확인을 위해 한 번 더")
                     .desired_width(260.0),
             );
             ui.add_enabled(
-                zip,
+                pw_format,
                 egui::Checkbox::new(&mut self.show_password, "암호 보기"),
             );
         });
+        if self.is_zip() {
+            field(ui, "암호 방식", |ui| {
+                let has_pw = !self.password.is_empty();
+                ui.add_enabled_ui(has_pw, |ui| {
+                    egui::ComboBox::from_id_salt("cipher")
+                        .selected_text(self.cipher.label())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for c in Encryption::ALL {
+                                ui.selectable_value(&mut self.cipher, c, c.label());
+                            }
+                        });
+                });
+            });
+            field(ui, "압축 방식", |ui| {
+                egui::ComboBox::from_id_salt("zipmethod")
+                    .selected_text(self.zip_method.label())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for m in ZipCompression::ALL {
+                            ui.selectable_value(&mut self.zip_method, m, m.label());
+                        }
+                    });
+            });
+        }
 
-        let note = if !self.is_zip() {
-            "TAR 계열은 형식 자체에 암호 기능이 없습니다. 암호를 걸려면 ZIP 을 선택하세요."
+        let note = if !pw_format {
+            "TAR 계열은 형식 자체에 암호 기능이 없습니다. 암호를 걸려면 ZIP 또는 7Z 를 선택하세요.".to_string()
         } else if self.mismatch() {
-            "두 암호가 서로 다릅니다."
+            "두 암호가 서로 다릅니다.".to_string()
         } else if !self.password.is_empty() {
-            "AES-256 으로 암호화합니다."
+            if self.is_sevenz() {
+                "AES-256 으로 암호화합니다. (7Z 고정)".to_string()
+            } else {
+                format!("{} 으로 암호화합니다.", self.cipher.label())
+            }
         } else {
-            ""
+            String::new()
         };
         if !note.is_empty() {
             field(ui, "", |ui| {
@@ -635,7 +745,7 @@ impl ExtractForm {
                     .desired_width(ui.available_width() - 100.0),
             );
             if ui.button("찾아보기...").clicked() {
-                let mut dialog = rfd::FileDialog::new().set_title("풀어낼 폴더 선택");
+                let mut dialog = crate::dialogs::FileDialog::new().set_title("풀어낼 폴더 선택");
                 let current = PathBuf::from(self.dest.trim());
                 if current.is_dir() {
                     dialog = dialog.set_directory(current);

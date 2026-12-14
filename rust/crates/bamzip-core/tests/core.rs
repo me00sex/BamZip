@@ -6,14 +6,29 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use common::{compress, extract_all, leftovers, make_source, tree_snapshot};
 use bamzip_core::{
-    ConflictAction, Error, ExtractOptions, Progress, format_of, open_archive, walk_inputs,
-    writer_for,
+    ArchiveWriter, ConflictAction, Error, ExtractOptions, Progress, ZipWriter, format_of,
+    open_archive, walk_inputs, writer_for,
 };
+use common::{compress, extract_all, leftovers, make_source, tree_snapshot};
+
+/// 시험용 문자열의 CP949 바이트를 그대로 돌려준다.
+fn cp949_bytes(name: &str) -> Vec<u8> {
+    match name {
+        "한글파일.txt" => vec![199, 209, 177, 219, 198, 196, 192, 207, 46, 116, 120, 116],
+        "문서/보고서.hwp" => {
+            vec![185, 174, 188, 173, 47, 186, 184, 176, 237, 188, 173, 46, 104, 119, 112]
+        }
+        "사진/여름 휴가.jpg" => {
+            vec![187, 231, 193, 248, 47, 191, 169, 184, 167, 32, 200, 222, 176, 161, 46, 106, 112, 103]
+        }
+        "한글.txt" => vec![199, 209, 177, 219, 46, 116, 120, 116],
+        other => panic!("cp949_bytes 미등록 이름: {other}"),
+    }
+}
 
 fn roundtrip(archive_name: &str, password: Option<&str>) {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join(archive_name);
 
@@ -80,34 +95,60 @@ fn roundtrip_tar_xz() {
     roundtrip("원본자료.tar.xz", None);
 }
 
+#[test]
+fn split_zip_roundtrip() {
+    let work = common::tempdir();
+    let src = make_source(work.path());
+    let archive = work.path().join("나눔.zip");
+    let items = walk_inputs(&[src.clone()]);
+    let mut writer = bamzip_core::writer_for_with_cipher_and_volume(
+        &archive,
+        6,
+        None,
+        bamzip_core::Encryption::Aes256,
+        bamzip_core::ZipCompression::Deflate,
+        Some(512 * 1024),
+    )
+    .unwrap();
+    writer.write(&items, &mut Progress::new()).unwrap();
+    assert!(work.path().join("나눔.z01").is_file(), "첫 볼륨이 있어야 한다");
+
+    let dest = work.path().join("out-split");
+    let names = extract_all(&work.path().join("나눔.z01"), &dest, None);
+    assert_eq!(tree_snapshot(&src), tree_snapshot(&dest.join("원본자료")));
+    assert!(names.iter().any(|n| n.contains("보고서 2026.txt")));
+
+    let dest2 = work.path().join("out-split2");
+    extract_all(&archive, &dest2, None);
+    assert_eq!(tree_snapshot(&src), tree_snapshot(&dest2.join("원본자료")));
+}
+
 /// CP949 로 기록된 구형 ZIP 의 파일명을 제대로 읽는지.
 #[test]
 fn cp949_zip() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let archive = work.path().join("legacy_cp949.zip");
     let korean = ["한글파일.txt", "문서/보고서.hwp", "사진/여름 휴가.jpg"];
 
-    // zip 라이브러리는 non-ASCII 이름에 UTF-8 플래그를 켠다. 진짜 구형 아카이브를
-    // 흉내 내려면 같은 길이의 ASCII 이름으로 쓴 다음 바이트를 바꿔치기해야 한다.
+    // 엔진은 이름 바이트를 그대로 기록하므로 같은 길이의 ASCII 이름으로 쓴
+    // 다음 바이트를 바꿔치기해 진짜 구형 아카이브를 흉내 낸다.
     let mut mapping = Vec::new();
     {
-        let mut zw = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let dummy = work.path().join("dummy.bin");
+        fs::write(&dummy, b"data").unwrap();
+        let mut items: Vec<(std::path::PathBuf, String)> = Vec::new();
         for (i, name) in korean.iter().enumerate() {
-            let raw = encoding_rs::EUC_KR.encode(name).0.into_owned();
+            let raw = cp949_bytes(name);
             let placeholder: String = format!("N{i:03}")
                 .chars()
                 .chain(std::iter::repeat('x'))
                 .take(raw.len())
                 .collect();
-            zw.start_file(
-                placeholder.as_str(),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zw.write_all(b"data").unwrap();
+            items.push((dummy.clone(), placeholder.clone()));
             mapping.push((placeholder.into_bytes(), raw));
         }
-        zw.finish().unwrap();
+        let mut zw = ZipWriter::new(&archive, 6, None);
+        zw.write(&items, &mut Progress::new()).unwrap();
     }
     let mut blob = fs::read(&archive).unwrap();
     for (placeholder, raw) in &mapping {
@@ -132,20 +173,18 @@ fn cp949_zip() {
 /// 경로 탈출을 시도하는 ZIP 이 상위 폴더를 오염시키지 않는지.
 #[test]
 fn zip_slip_is_blocked() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let archive = work.path().join("evil.zip");
     {
-        let mut zw = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        for (name, data) in [
-            ("../../pwned.txt", b"x".as_slice()),
-            ("C:/abs.txt", b"y"),
-            ("normal.txt", b"ok"),
-        ] {
-            zw.start_file(name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zw.write_all(data).unwrap();
-        }
-        zw.finish().unwrap();
+        let dummy = work.path().join("dummy.bin");
+        fs::write(&dummy, b"x").unwrap();
+        let items: Vec<(std::path::PathBuf, String)> =
+            ["../../pwned.txt", "C:/abs.txt", "normal.txt"]
+                .iter()
+                .map(|name| (dummy.clone(), (*name).to_owned()))
+                .collect();
+        let mut zw = ZipWriter::new(&archive, 6, None);
+        zw.write(&items, &mut Progress::new()).unwrap();
     }
 
     let dest = work.path().join("slip").join("inner");
@@ -163,7 +202,7 @@ fn zip_slip_is_blocked() {
 /// 확장자가 거짓일 때도 매직 바이트로 알아보는지.
 #[test]
 fn format_sniffing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let real = work.path().join("진짜.zip");
     compress(&src, &real, None);
@@ -184,7 +223,7 @@ fn format_sniffing() {
 /// 최상위 폴더 하나뿐이면 벗겨 내는 옵션.
 #[test]
 fn strip_root() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("원본자료.zip");
     compress(&src, &archive, None);
@@ -205,7 +244,7 @@ fn strip_root() {
 /// AES 암호 ZIP 이 암호 없이는 안 열리는지.
 #[test]
 fn password() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path()).join("readme.txt");
     let archive = work.path().join("secret.zip");
     let mut writer = writer_for(&archive, 6, Some("비밀1234")).unwrap();
@@ -234,7 +273,7 @@ fn password() {
 /// 진행 중 취소가 실제로 멈추고, 반쪽짜리 파일을 남기지 않는지.
 #[test]
 fn cancel_extract() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("원본자료.zip");
     compress(&src, &archive, None);
@@ -266,7 +305,7 @@ fn cancel_extract() {
 /// 압축 중 취소하면 아카이브 파일 자체가 생기지 않는다.
 #[test]
 fn cancel_compress() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     for name in ["취소.zip", "취소.tar.gz"] {
         let archive = work.path().join(name);
@@ -290,7 +329,7 @@ fn cancel_compress() {
 /// 이미 있는 파일과 겹칠 때 고른 대로 처리하는지.
 #[test]
 fn conflict_actions() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("원본자료.tar.gz");
     compress(&src, &archive, None);
@@ -348,7 +387,7 @@ fn conflict_actions() {
 /// 일부 항목만 골라 풀기 (UI 에서 선택해서 풀 때).
 #[test]
 fn extract_selected_members() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     for name in ["골라.zip", "골라.tar.xz"] {
         let archive = work.path().join(name);
@@ -378,22 +417,22 @@ fn extract_selected_members() {
 /// tar 로 감싸지 않은 단일 .gz/.bz2/.xz 도 열려야 한다.
 #[test]
 fn single_compressed_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let payload = "단일 파일 압축 내용\n".repeat(300).into_bytes();
 
     let write = |name: &str| {
         let path = work.path().join(name);
         let file = fs::File::create(&path).unwrap();
         if name.ends_with(".gz") {
-            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut enc = bamarc_codec::gzip::GzEncoder::new(file, 6);
             enc.write_all(&payload).unwrap();
             enc.finish().unwrap();
         } else if name.ends_with(".bz2") {
-            let mut enc = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
+            let mut enc = bamarc_codec::bzip2::BzEncoder::new(file, 6);
             enc.write_all(&payload).unwrap();
             enc.finish().unwrap();
         } else {
-            let mut enc = liblzma::write::XzEncoder::new(file, 6);
+            let mut enc = bamarc_codec::xz::XzEncoder::new(file, 6);
             enc.write_all(&payload).unwrap();
             enc.finish().unwrap();
         }
@@ -435,7 +474,7 @@ fn single_compressed_file() {
 /// 손상된 아카이브를 무결성 검사가 잡아내는지.
 #[test]
 fn integrity_test_detects_damage() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     for name in ["손상.zip", "손상.tar.gz"] {
         let archive = work.path().join(name);
@@ -467,20 +506,46 @@ fn integrity_test_detects_damage() {
 /// 인코딩을 바꾸면 목록이 다시 만들어진다.
 #[test]
 fn reencode_names() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let archive = work.path().join("인코딩.tar");
     // 이름을 CP949 바이트 그대로 넣은 tar.
     {
-        let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
-        let mut header = tar::Header::new_ustar();
-        let raw = encoding_rs::EUC_KR.encode("한글.txt").0.into_owned();
-        header.as_ustar_mut().unwrap().name[..raw.len()].copy_from_slice(&raw);
-        header.set_size(2);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_cksum();
-        builder.append(&header, b"hi".as_slice()).unwrap();
-        builder.finish().unwrap();
+        let raw = cp949_bytes("한글.txt");
+        let placeholder: String = std::iter::repeat('x').take(raw.len()).collect();
+        let src = work.path().join(&placeholder);
+        fs::write(&src, b"hi").unwrap();
+        let mut writer = writer_for(&archive, 6, None).unwrap();
+        writer
+            .write(&[(src, placeholder.clone())], &mut Progress::new())
+            .unwrap();
+        // 같은 길이의 자리 이름 바이트를 CP949 원본으로 바꿔치기한다.
+        let mut blob = fs::read(&archive).unwrap();
+        let placeholder = placeholder.into_bytes();
+        let mut i = 0;
+        while let Some(pos) = blob[i..]
+            .windows(placeholder.len())
+            .position(|w| w == placeholder.as_slice())
+        {
+            let at = i + pos;
+            blob[at..at + raw.len()].copy_from_slice(&raw);
+            i = at + raw.len();
+        }
+        // 이름 바이트가 바뀌었으므로 헤더 체크섬을 다시 계산한다.
+        let name_at = blob
+            .windows(raw.len())
+            .position(|w| w == raw.as_slice())
+            .unwrap();
+        let block_start = name_at - (name_at % 512);
+        for b in &mut blob[block_start + 148..block_start + 156] {
+            *b = b' ';
+        }
+        let sum: u32 = blob[block_start..block_start + 512]
+            .iter()
+            .map(|&b| b as u32)
+            .sum();
+        let ck = format!("{:06o}\0 ", sum);
+        blob[block_start + 148..block_start + 156].copy_from_slice(ck.as_bytes());
+        fs::write(&archive, blob).unwrap();
     }
     let mut reader = open_archive(&archive, None).unwrap();
     assert_eq!(reader.encoding(), "cp949");
@@ -494,7 +559,7 @@ fn reencode_names() {
 
 #[test]
 fn unsupported_inputs() {
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let text = work.path().join("그냥.txt");
     fs::write(&text, "not an archive").unwrap();
     assert!(matches!(
@@ -505,5 +570,6 @@ fn unsupported_inputs() {
         open_archive(&work.path().join("없음.zip"), None),
         Err(Error::Unsupported(_))
     ));
-    assert!(writer_for(&work.path().join("x.rar"), 6, None).is_err());
+    assert!(writer_for(&work.path().join("x.alz"), 6, None).is_err());
+    assert!(writer_for(&work.path().join("x.rar"), 6, None).is_ok());
 }

@@ -38,7 +38,7 @@ fn build_with_7z(exe: &Path, src: &Path, archive: &Path, extra: &[&str]) {
 #[test]
 fn sevenzip_roundtrip() {
     let Some(exe) = seven_zip() else { return };
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("샘플.7z");
     build_with_7z(&exe, &src, &archive, &[]);
@@ -65,7 +65,7 @@ fn sevenzip_roundtrip() {
 #[test]
 fn sevenzip_progress_and_strip_root() {
     let Some(exe) = seven_zip() else { return };
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("샘플.7z");
     build_with_7z(&exe, &src, &archive, &[]);
@@ -85,7 +85,7 @@ fn sevenzip_progress_and_strip_root() {
 #[test]
 fn sevenzip_password() {
     let Some(exe) = seven_zip() else { return };
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("샘플-암호.7z");
     build_with_7z(&exe, &src, &archive, &["-p비밀1234"]);
@@ -113,7 +113,7 @@ fn sevenzip_password() {
 #[test]
 fn header_encrypted() {
     let Some(exe) = seven_zip() else { return };
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("헤더암호.7z");
     build_with_7z(&exe, &src, &archive, &["-mhe=on", "-p테스트암호"]);
@@ -130,7 +130,7 @@ fn header_encrypted() {
 #[test]
 fn integrity_test() {
     let Some(exe) = seven_zip() else { return };
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let src = make_source(work.path());
     let archive = work.path().join("검사.7z");
     build_with_7z(&exe, &src, &archive, &[]);
@@ -146,9 +146,7 @@ fn integrity_test() {
 // tests/rar_fixture.py 와 같은 구조다.
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = flate2::Crc::new();
-    crc.update(data);
-    crc.sum()
+    bamarc_crypto::crc32::crc32(data)
 }
 
 fn with_crc(body: Vec<u8>) -> Vec<u8> {
@@ -210,7 +208,7 @@ fn rar_files() {
     if seven_zip().is_none() {
         return;
     }
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let text = "hello rar\n".repeat(40).into_bytes();
     let binary: Vec<u8> = (0..=255u8).collect::<Vec<_>>().repeat(300);
     let archive = work.path().join("조립.rar");
@@ -278,13 +276,12 @@ fn rar_korean_names() {
         eprintln!("건너뜀: OEM 코드페이지가 {} 입니다", oem_codepage());
         return;
     }
-    let work = tempfile::tempdir().unwrap();
+    let work = common::tempdir();
     let text = "한글 내용 테스트\n".repeat(40).into_bytes();
-    let dir = encoding_rs::EUC_KR.encode("샘플").0.into_owned();
-    let file = encoding_rs::EUC_KR
-        .encode("샘플\\읽어보기.txt")
-        .0
-        .into_owned();
+    let dir: Vec<u8> = vec![187, 249, 199, 195];
+    let file: Vec<u8> = vec![
+        187, 249, 199, 195, 92, 192, 208, 190, 238, 186, 184, 177, 226, 46, 116, 120, 116,
+    ];
     let archive = work.path().join("조립-한글.rar");
     build_rar(&archive, &[&dir], &[(&file, &text)]);
 
@@ -298,9 +295,7 @@ fn rar_korean_names() {
 }
 
 #[test]
-fn rar_write_refused() {
-    let err = writer_for(Path::new("만들기.rar"), 6, None)
-        .err()
-        .expect("RAR 압축은 거부해야 한다");
-    assert!(matches!(err, Error::Unsupported(_)));
+fn rar_write_supported() {
+    let writer = writer_for(Path::new("만들기.rar"), 6, None).expect("RAR 압축을 만들 수 있어야 한다");
+    assert_eq!(writer.format_name(), "RAR");
 }

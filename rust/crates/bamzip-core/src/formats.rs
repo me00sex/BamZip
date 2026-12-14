@@ -82,11 +82,43 @@ const EXTENSION_FORMATS: &[(&str, &str)] = &[
     (".sfx", "sfx"),
 ];
 
+/// ZIP 암호화 방식. 기본값은 ZIP 2.0(구식 ZipCrypto)이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encryption {
+    /// 전통 PKZIP 암호 (ZIP 2.0). 호환성은 최고, 강도는 가장 약함.
+    #[default]
+    Zip2,
+    /// WinZip AES-256.
+    Aes256,
+    /// WinZip AES-192.
+    Aes192,
+    /// WinZip AES-128.
+    Aes128,
+}
+
+impl Encryption {
+    pub const ALL: [Encryption; 4] = [
+        Encryption::Zip2,
+        Encryption::Aes256,
+        Encryption::Aes192,
+        Encryption::Aes128,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Encryption::Zip2 => "ZIP 2.0 (ZipCrypto)",
+            Encryption::Aes256 => "AES-256",
+            Encryption::Aes192 => "AES-192",
+            Encryption::Aes128 => "AES-128",
+        }
+    }
+}
+
 /// 압축(생성) 가능한 포맷: (포맷 이름, 표시 이름).
-/// RAR 은 여기 없다 — [`READ_ONLY_NOTES`] 참조.
 pub const WRITABLE_FORMATS: &[(&str, &str)] = &[
     ("zip", "ZIP (.zip)"),
     ("7z", "7Z (.7z)"),
+    ("rar", "RAR (.rar)"),
     ("tar.gz", "TAR + GZIP (.tar.gz)"),
     ("tgz", "TAR + GZIP (.tgz)"),
     ("tar", "TAR (.tar)"),
@@ -98,8 +130,26 @@ pub const WRITABLE_FORMATS: &[(&str, &str)] = &[
     ("bz2", "BZIP2 단일 파일 (.bz2)"),
     ("xz", "XZ 단일 파일 (.xz)"),
     ("zstd", "ZSTD 단일 파일 (.zst)"),
+    ("lz4", "LZ4 단일 파일 (.lz4)"),
+    ("lz5", "LZ5 단일 파일 (.lz5)"),
+    ("lizard", "Lizard 단일 파일 (.lizard)"),
+    ("br", "Brotli 단일 파일 (.br)"),
+    ("lzma", "LZMA 단일 파일 (.lzma)"),
     ("wim", "WIM (.wim)"),
     ("sfx", "SFX 실행 파일 (.exe)"),
+    ("egg", "EGG (.egg)"),
+    ("arj", "ARJ (.arj)"),
+    ("lzh", "LZH (.lzh)"),
+    ("cab", "CAB (.cab)"),
+    ("iso", "ISO (.iso)"),
+    ("deb", "DEB (.deb)"),
+    ("rpm", "RPM (.rpm)"),
+    ("msi", "MSI (.msi)"),
+    ("nsis", "NSIS (.nsis)"),
+    ("udf", "UDF (.udf)"),
+    ("img", "IMG (.img)"),
+    ("asar", "ASAR (.asar)"),
+    ("cpio", "CPIO (.cpio)"),
 ];
 
 /// 해제할 수 있는 모든 포맷의 표시 이름 (정보 화면 표시용).
@@ -118,12 +168,7 @@ pub const ASSOCIABLE: &[&str] = &[
 ];
 
 /// 읽기만 되고 만들 수는 없는 포맷 (사용자에게 이유를 알려 주기 위함).
-pub const READ_ONLY_NOTES: &[(&str, &str)] = &[
-    (
-        "rar",
-        "RAR 은 RARLAB 독점 포맷이라 압축은 만들 수 없고 해제만 됩니다.",
-    ),
-];
+pub const READ_ONLY_NOTES: &[(&str, &str)] = &[];
 
 const TAR_SUFFIXES: &[&str] = &[".tar.gz", ".tar.bz2", ".tar.xz"];
 
@@ -200,7 +245,26 @@ pub fn open_archive(path: &Path, password: Option<&str>) -> Result<Box<dyn Archi
         ))
     };
 
-    Ok(match format_of(path).ok_or_else(unsupported)? {
+    let fmt = format_of(path).ok_or_else(unsupported)?;
+    // 분할 볼륨 집합은 엔진 리더가 이어 붙여서 연다. 네이티브 ZIP 리더는
+    // 단일 볼륨만 보므로 첫·마지막 볼륨으로는 열 수 없다.
+    let hint = if fmt == "zip" {
+        Some(ziplib::Format::Zip)
+    } else {
+        None
+    };
+    if ziplib::volume::SplitReader::open_if_split(path, hint)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(Box::new(BamArcReader::open(
+            path,
+            password,
+            &fmt.to_uppercase(),
+        )?));
+    }
+    Ok(match fmt {
         "zip" => Box::new(ZipReader::open(path, password)?),
         "tar" => Box::new(TarReader::open(path)?),
         // .gz/.bz2/.xz 는 tar 를 감싼 것일 수도, 파일 하나만 압축한 것일 수도
@@ -230,26 +294,63 @@ pub fn open_archive(path: &Path, password: Option<&str>) -> Result<Box<dyn Archi
 /// 저장할 파일 이름에서 알맞은 라이터를 고른다.
 ///
 /// level: 0(저장만) ~ 9(최대). 암호는 ZIP 에서만 쓰인다.
+/// 기존 호출부를 위해 암호 방식은 AES-256 으로 둔다.
 pub fn writer_for(
     path: &Path,
     level: i32,
     password: Option<&str>,
 ) -> Result<Box<dyn ArchiveWriter>> {
+    writer_for_with_cipher(
+        path,
+        level,
+        password,
+        Encryption::Aes256,
+        crate::zip_handler::ZipCompression::Deflate,
+    )
+}
+
+/// 암호 방식을 지정할 수 있는 라이터 선택. 기본값은 ZIP 2.0(ZipCrypto)이다.
+pub fn writer_for_with_cipher(
+    path: &Path,
+    level: i32,
+    password: Option<&str>,
+    cipher: Encryption,
+    method: crate::zip_handler::ZipCompression,
+) -> Result<Box<dyn ArchiveWriter>> {
+    writer_for_with_cipher_and_volume(path, level, password, cipher, method, None)
+}
+
+/// 분할 크기(바이트)를 지정할 수 있는 라이터 선택.
+pub fn writer_for_with_cipher_and_volume(
+    path: &Path,
+    level: i32,
+    password: Option<&str>,
+    cipher: Encryption,
+    method: crate::zip_handler::ZipCompression,
+    volume_size: Option<u64>,
+) -> Result<Box<dyn ArchiveWriter>> {
     let name = lower_name(path);
     if TAR_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-        return Ok(Box::new(TarWriter::new(path, level)));
+        return Ok(Box::new(TarWriter::new(path, level).volume_size(volume_size)));
     }
     let ext = extension_of(&name);
     match ext {
         ".tgz" | ".taz" | ".tbz" | ".tbz2" | ".tb2" | ".txz" | ".tar" => {
-            Ok(Box::new(TarWriter::new(path, level)))
+            Ok(Box::new(TarWriter::new(path, level).volume_size(volume_size)))
         }
-        ".zip" => Ok(Box::new(ZipWriter::new(path, level, password))),
-        // BamArc 엔진이 만드는 포맷: 7Z, TAR.ZSTD, 단일 스트림, WIM, SFX.
+        ".zip" => Ok(Box::new(
+            ZipWriter::new_with_cipher(path, level, password, cipher, method)
+                .volume_size(volume_size),
+        )),
+        // BamArc 엔진이 만드는 포맷: 7Z, TAR.ZSTD, 단일 스트림, WIM, SFX와 기타 엔진 포맷.
         ".7z" | ".tzst" | ".zst" | ".zstd" | ".gz" | ".bz2" | ".xz" | ".wim" | ".exe"
-        | ".sfx" => Ok(Box::new(BamArcWriter::new(path, level, password)?)),
+        | ".sfx" | ".rar" | ".egg" | ".arj" | ".lzh" | ".lha" | ".cab" | ".iso"
+        | ".deb" | ".rpm" | ".msi" | ".nsis" | ".udf" | ".img" | ".asar" | ".cpio"
+        | ".lz4" | ".lz5" | ".lizard" | ".br" | ".lzma" => Ok(Box::new(
+            BamArcWriter::new_with_volume(path, level, password, volume_size)?,
+        )),
         _ => Err(Error::Unsupported(format!(
-            "만들 수 없는 형식입니다: {}\nzip, 7z, tar, tar.gz(tgz), tar.bz2, tar.xz, tar.zst, gz, bz2, xz, zst, wim, sfx 로만 압축할 수 있습니다.",
+            "만들 수 없는 형식입니다: {}",
             if ext.is_empty() { name.as_str() } else { ext }
         ))),
     }
@@ -272,6 +373,25 @@ pub fn default_extension(fmt: &str) -> &'static str {
         "zstd" => ".zst",
         "wim" => ".wim",
         "sfx" => ".exe",
+        "rar" => ".rar",
+        "egg" => ".egg",
+        "arj" => ".arj",
+        "lzh" => ".lzh",
+        "cab" => ".cab",
+        "iso" => ".iso",
+        "deb" => ".deb",
+        "rpm" => ".rpm",
+        "msi" => ".msi",
+        "nsis" => ".nsis",
+        "udf" => ".udf",
+        "img" => ".img",
+        "asar" => ".asar",
+        "cpio" => ".cpio",
+        "lz4" => ".lz4",
+        "lz5" => ".lz5",
+        "lizard" => ".lizard",
+        "br" => ".br",
+        "lzma" => ".lzma",
         _ => ".zip",
     }
 }
@@ -324,6 +444,17 @@ mod tests {
                 .format_name(),
             "ZIP"
         );
-        assert!(writer_for(Path::new("a.rar"), 6, None).is_err());
+        assert_eq!(
+            writer_for(Path::new("a.rar"), 6, None)
+                .unwrap()
+                .format_name(),
+            "RAR"
+        );
+        assert_eq!(
+            writer_for(Path::new("a.egg"), 6, None)
+                .unwrap()
+                .format_name(),
+            "EGG"
+        );
     }
 }

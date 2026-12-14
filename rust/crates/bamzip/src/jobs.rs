@@ -13,8 +13,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use bamzip_core::{
-    ConflictAction, Entry, Error, ExtractOptions, Progress, open_archive, strip_archive_suffix,
-    unique_path, walk_inputs, writer_for,
+    ConflictAction, Encryption, Entry, Error, ExtractOptions, Progress, ZipCompression,
+    open_archive, strip_archive_suffix, unique_path, walk_inputs,
+    writer_for_with_cipher_and_volume,
 };
 
 use crate::cli::{Mode, Request};
@@ -75,6 +76,9 @@ pub enum Job {
         target: CompressTarget,
         level: i32,
         password: Option<String>,
+        cipher: Encryption,
+        zip_method: ZipCompression,
+        volume_size: Option<u64>,
     },
     /// 창이 필요한 동작 (열기, 대화상자).
     Window { mode: Mode, paths: Vec<PathBuf> },
@@ -121,6 +125,7 @@ pub fn plan(requests: Vec<Request>) -> Vec<Job> {
             mode,
             paths,
             password,
+            volume_size,
         } = request;
         match mode {
             Mode::CompressZip | Mode::CompressTgz if !paths.is_empty() => {
@@ -131,8 +136,8 @@ pub fn plan(requests: Vec<Request>) -> Vec<Job> {
                 };
                 // 같은 동작·같은 암호의 압축은 하나로 합친다.
                 let index = jobs.iter().position(|job| {
-                    matches!(job, Job::Compress { target: CompressTarget::Auto(e), password: p, .. }
-                        if *e == ext && *p == password)
+                    matches!(job, Job::Compress { target: CompressTarget::Auto(e), password: p, cipher: c, zip_method: m, volume_size: v, .. }
+                        if *e == ext && *p == password && *c == Encryption::Zip2 && *m == ZipCompression::Deflate && *v == volume_size)
                 });
                 let index = index.unwrap_or_else(|| {
                     jobs.push(Job::Compress {
@@ -140,6 +145,9 @@ pub fn plan(requests: Vec<Request>) -> Vec<Job> {
                         target: CompressTarget::Auto(ext),
                         level,
                         password: password.clone(),
+                        cipher: Encryption::Zip2,
+                        zip_method: ZipCompression::Deflate,
+                        volume_size,
                     });
                     jobs.len() - 1
                 });
@@ -393,6 +401,9 @@ fn compress(
     target: &CompressTarget,
     level: i32,
     password: Option<&str>,
+    cipher: Encryption,
+    zip_method: ZipCompression,
+    volume_size: Option<u64>,
     progress: &mut Progress,
 ) -> Outcome {
     let subject = sources.first().cloned().unwrap_or_default();
@@ -409,7 +420,8 @@ fn compress(
             }
             CompressTarget::Exact(path) => path.clone(),
         };
-        let mut writer = writer_for(&path, level, password)?;
+        let mut writer =
+            writer_for_with_cipher_and_volume(&path, level, password, cipher, zip_method, volume_size)?;
         if password.is_some() && !writer.supports_password() {
             note = Some(format!(
                 "{} 는 암호를 지원하지 않아 암호 없이 만들었습니다.",
@@ -439,7 +451,19 @@ pub fn run_job(job: &Job, progress: &mut Progress) -> Outcome {
             target,
             level,
             password,
-        } => compress(sources, target, *level, password.as_deref(), progress),
+            cipher,
+            zip_method,
+            volume_size,
+        } => compress(
+            sources,
+            target,
+            *level,
+            password.as_deref(),
+            *cipher,
+            *zip_method,
+            *volume_size,
+            progress,
+        ),
         Job::Window { .. } => Outcome::NeedsWindow,
     }
 }
@@ -663,6 +687,7 @@ mod tests {
             mode,
             paths: paths.iter().map(PathBuf::from).collect(),
             password: None,
+            volume_size: None,
         }
     }
 

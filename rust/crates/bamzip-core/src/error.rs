@@ -9,30 +9,46 @@ use std::io;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
     /// 아카이브 처리 중 발생한 일반 오류.
-    #[error("{0}")]
     Archive(String),
 
     /// 암호가 필요하거나 틀렸다.
-    #[error("{0}")]
     PasswordRequired(String),
 
     /// 지원하지 않는 포맷.
-    #[error("{0}")]
     Unsupported(String),
 
     /// 사용자가 취소했다.
-    #[error("{0}")]
     Cancelled(String),
 
     /// RAR/7Z 해제 엔진(7z.exe)을 찾지 못했다.
-    #[error("{0}")]
     SevenZipMissing(String),
 
-    #[error("{0}")]
     Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Archive(msg)
+            | Error::PasswordRequired(msg)
+            | Error::Unsupported(msg)
+            | Error::Cancelled(msg)
+            | Error::SevenZipMissing(msg) => f.write_str(msg),
+            Error::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 impl Error {

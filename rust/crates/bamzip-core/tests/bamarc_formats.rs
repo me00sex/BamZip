@@ -1,11 +1,15 @@
 //! BamArc 엔진으로 읽고 쓰는 포맷들의 통합 테스트.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{TempDir, tempdir};
+
 use bamzip_core::{
-    ArchiveWriter, ExtractOptions, Progress, format_of, is_archive, open_archive, walk_inputs,
-    writer_for,
+    ArchiveWriter, Encryption, ExtractOptions, Progress, ZipCompression, format_of, is_archive,
+    open_archive, walk_inputs, writer_for, writer_for_with_cipher,
 };
 
 fn sample_tree(dir: &Path) -> PathBuf {
@@ -16,8 +20,8 @@ fn sample_tree(dir: &Path) -> PathBuf {
     src
 }
 
-fn round_trip(archive_name: &str, password: Option<&str>) -> (tempfile::TempDir, PathBuf) {
-    let td = tempfile::tempdir().unwrap();
+fn round_trip(archive_name: &str, password: Option<&str>) -> (TempDir, PathBuf) {
+    let td = tempdir();
     let src = sample_tree(td.path());
     let archive = td.path().join(archive_name);
     let mut writer = writer_for(&archive, 6, password).unwrap();
@@ -62,11 +66,12 @@ fn creates_and_reads_7z() {
 #[test]
 fn creates_and_reads_7z_with_password() {
     let (_td, archive) = round_trip("secret.7z", Some("pw12345"));
-    // 비밀번호 없이는 열 수 없다.
+    // 비밀번호 없이는 내용을 읽을 수 없다. 헤더 암호화면 열기 자체가 실패할 수 있다.
     match open_archive(&archive, None) {
         Ok(mut reader) => {
-            // 헤더가 암호화된 경우 목록 조회가 실패해야 한다.
-            assert!(reader.entries().is_empty() || reader.test(&mut Progress::new()).is_ok_and(|v| !v.is_empty() || true));
+            if !reader.entries().is_empty() {
+                assert!(reader.test(&mut Progress::new()).is_err());
+            }
         }
         Err(_) => {}
     }
@@ -80,7 +85,7 @@ fn creates_and_reads_tar_zstd() {
 
 #[test]
 fn single_file_gz_round_trip() {
-    let td = tempfile::tempdir().unwrap();
+    let td = tempdir();
     let src = td.path().join("hello.txt");
     fs::write(&src, b"single stream content\n").unwrap();
     let archive = td.path().join("hello.txt.gz");
@@ -96,8 +101,76 @@ fn single_file_gz_round_trip() {
 }
 
 #[test]
+fn zip_cipher_selection_round_trip() {
+    for cipher in Encryption::ALL {
+        let td = tempdir();
+        let src = td.path().join("hello.txt");
+        fs::write(&src, b"cipher test\n").unwrap();
+        let archive = td.path().join("cipher.zip");
+        let mut writer =
+            writer_for_with_cipher(&archive, 6, Some("pw123"), cipher, ZipCompression::Deflate)
+                .unwrap();
+        writer
+            .write(&[(src, "hello.txt".into())], &mut Progress::new())
+            .unwrap();
+
+        // 틀린 암호 / 암호 없음은 거부되어야 한다.
+        let mut bad = open_archive(&archive, Some("wrong")).unwrap();
+        let bad_entry = bad.entries()[0].clone();
+        assert!(bad.read_bytes(&bad_entry).unwrap_err().is_password(), "{cipher:?}");
+        let mut no_pw = open_archive(&archive, None).unwrap();
+        let no_pw_entry = no_pw.entries()[0].clone();
+        assert!(no_pw.read_bytes(&no_pw_entry).unwrap_err().is_password(), "{cipher:?}");
+
+        // 맞는 암호로 읽힌다.
+        let mut reader = open_archive(&archive, Some("pw123")).unwrap();
+        let entry = reader.entries()[0].clone();
+        assert!(entry.encrypted, "{cipher:?}");
+        assert_eq!(reader.read_bytes(&entry).unwrap(), b"cipher test\n", "{cipher:?}");
+    }
+}
+
+#[test]
+fn zip_method_selection_round_trip() {
+    let expected_method = [
+        (ZipCompression::Store, "저장"),
+        (ZipCompression::Deflate, "Deflate"),
+        (ZipCompression::Bzip2, "BZip2"),
+        (ZipCompression::Zstd, "Zstandard"),
+        (ZipCompression::Xz, "XZ"),
+        (ZipCompression::Ppmd, "PPMd"),
+    ];
+    for (method, label) in expected_method {
+        let td = tempdir();
+        let src = td.path().join("hello.txt");
+        fs::write(&src, b"method test content, repeated repeated repeated\n").unwrap();
+        let archive = td.path().join("method.zip");
+        let mut writer = writer_for_with_cipher(
+            &archive,
+            6,
+            None,
+            Encryption::Zip2,
+            method,
+        )
+        .unwrap();
+        writer
+            .write(&[(src, "hello.txt".into())], &mut Progress::new())
+            .unwrap();
+
+        let mut reader = open_archive(&archive, None).unwrap();
+        let entry = reader.entries()[0].clone();
+        assert_eq!(entry.method, label, "{method:?}");
+        assert_eq!(
+            reader.read_bytes(&entry).unwrap(),
+            b"method test content, repeated repeated repeated\n",
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
 fn reads_store_egg_fixture() {
-    let td = tempfile::tempdir().unwrap();
+    let td = tempdir();
     let archive = td.path().join("store.egg");
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store.egg"),

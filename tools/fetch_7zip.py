@@ -46,7 +46,10 @@ def report() -> None:
 def copy_from_installed() -> bool:
     """시스템에 설치된 7-Zip 에서 가져온다."""
     sys.path.insert(0, str(ROOT))
-    from bamzip.core.sevenzip import find_7z
+    try:
+        from bamzip.core.sevenzip import find_7z
+    except ImportError:
+        return False
 
     exe = find_7z(refresh=True)
     if exe is None or not exe.name.lower() == "7z.exe":

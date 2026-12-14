@@ -21,7 +21,9 @@
 //! ```
 
 mod archive;
+pub mod datetime;
 pub mod encoding;
+mod encoding_tables;
 mod entry;
 mod error;
 mod formats;
@@ -35,17 +37,19 @@ mod zip_handler;
 pub use archive::{
     ArchiveReader, ArchiveWriter, ConflictFn, ExtractOptions, common_root, walk_inputs,
 };
+pub use datetime::NaiveDateTime;
 pub use entry::{CancelToken, ConflictAction, Entry, Progress, ProgressCallback};
 pub use error::{Error, Result};
 pub use formats::{
-    ASSOCIABLE, READABLE_FORMATS, READ_ONLY_NOTES, WRITABLE_FORMATS, default_extension, format_of,
-    is_archive, open_archive, sniff, strip_archive_suffix, writer_for,
+    ASSOCIABLE, READABLE_FORMATS, READ_ONLY_NOTES, WRITABLE_FORMATS, Encryption, default_extension,
+    format_of, is_archive, open_archive, sniff, strip_archive_suffix, writer_for,
+    writer_for_with_cipher, writer_for_with_cipher_and_volume,
 };
 pub use path_safety::{format_size, unique_path};
 pub use sevenzip_reader::SevenZipReader;
 pub use tar_handler::{Compression, SingleFileReader, TarReader, TarWriter};
 pub use bamarc_reader::{BamArcReader, BamArcWriter};
-pub use zip_handler::{ZipReader, ZipWriter};
+pub use zip_handler::{ZipCompression, ZipReader, ZipWriter};
 
 pub const APP_NAME: &str = "BamZip";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -64,6 +64,8 @@ pub struct Request {
     /// 절대 경로. 다른 프로세스로 넘어가도 의미가 같아야 한다.
     pub paths: Vec<PathBuf>,
     pub password: Option<String>,
+    /// 분할 압축 크기(바이트). None이면 나누지 않는다.
+    pub volume_size: Option<u64>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -102,6 +104,7 @@ pub fn help_text() -> String {
 
 옵션:
   -p, --password 암호  아카이브 암호 (ZIP/7Z 압축 시 AES-256 으로 암호화)
+  --volume-size MB     압축을 MB 단위 볼륨으로 분할 (0이면 분할하지 않음)
   -V, --version        버전 출력
   -h, --help           이 도움말 출력
 "
@@ -134,6 +137,19 @@ fn action_for(flag: &str) -> Option<Action> {
     })
 }
 
+/// 분할 크기를 MB 단위 정수로 해석한다. 0이면 분할하지 않는다.
+fn parse_volume_mb(text: &str) -> Result<Option<u64>, String> {
+    let mb: u64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("분할 크기가 올바르지 않습니다: {text} (MB 단위 정수)"))?;
+    Ok(if mb == 0 {
+        None
+    } else {
+        Some(mb * 1024 * 1024)
+    })
+}
+
 /// 명령줄을 해석한다. 오류면 사용자에게 보여 줄 메시지를 돌려준다.
 pub fn parse<I>(args: I) -> Result<Command, String>
 where
@@ -141,6 +157,7 @@ where
 {
     let mut action: Option<(Action, String)> = None;
     let mut password: Option<String> = None;
+    let mut volume_size: Option<u64> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut only_paths = false;
 
@@ -165,6 +182,15 @@ where
             flag if flag.starts_with("--password=") => {
                 password = Some(flag["--password=".len()..].to_owned());
             }
+            "--volume-size" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("{text} 다음에 MB 크기를 적어 주세요."))?;
+                volume_size = parse_volume_mb(&value.to_string_lossy())?;
+            }
+            flag if flag.starts_with("--volume-size=") => {
+                volume_size = parse_volume_mb(&flag["--volume-size=".len()..])?;
+            }
             flag => {
                 let found =
                     action_for(flag).ok_or_else(|| format!("알 수 없는 옵션입니다: {flag}"))?;
@@ -186,6 +212,7 @@ where
         mode,
         paths: paths.clone(),
         password: password.clone(),
+        volume_size,
     };
 
     Ok(match action.map(|(a, _)| a) {

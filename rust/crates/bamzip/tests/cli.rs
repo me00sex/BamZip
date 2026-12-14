@@ -13,14 +13,149 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use winreg::RegKey;
-use winreg::enums::HKEY_CURRENT_USER;
+use std::ffi::c_void;
+use std::io;
+
+type HKEY = *mut c_void;
+const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(hKey: HKEY, lpSubKey: *const u16, ulOptions: u32, samDesired: u32, phkResult: *mut HKEY) -> i32;
+    fn RegCreateKeyExW(hKey: HKEY, lpSubKey: *const u16, Reserved: usize, lpClass: *const u16, dwOptions: u32, samDesired: u32, lpSecurityAttributes: *const c_void, phkResult: *mut HKEY, lpdwDisposition: *mut u32) -> i32;
+    fn RegQueryValueExW(hKey: HKEY, lpValueName: *const u16, lpReserved: *mut c_void, lpType: *mut u32, lpData: *mut u8, lpcbData: *mut u32) -> i32;
+    fn RegSetValueExW(hKey: HKEY, lpValueName: *const u16, Reserved: u32, dwType: u32, lpData: *const u8, cbData: u32) -> i32;
+    fn RegDeleteTreeW(hKey: HKEY, lpSubKey: *const u16) -> i32;
+    fn RegCloseKey(hKey: HKEY) -> i32;
+}
+
+struct RegKey {
+    handle: HKEY,
+    owned: bool,
+}
+
+fn reg_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn reg_check(rc: i32) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
+}
+
+impl RegKey {
+    fn predef(handle: HKEY) -> Self {
+        Self { handle, owned: false }
+    }
+    fn open_subkey(&self, path: &str) -> io::Result<RegKey> {
+        let wide_path = reg_wide(path);
+        let mut handle: HKEY = std::ptr::null_mut();
+        reg_check(unsafe { RegOpenKeyExW(self.handle, wide_path.as_ptr(), 0, 0x20019, &mut handle) })?;
+        Ok(Self { handle, owned: true })
+    }
+    fn create_subkey(&self, path: &str) -> io::Result<(RegKey, u32)> {
+        let wide_path = reg_wide(path);
+        let mut handle: HKEY = std::ptr::null_mut();
+        let mut disposition: u32 = 0;
+        reg_check(unsafe {
+            RegCreateKeyExW(
+                self.handle,
+                wide_path.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                0x20006,
+                std::ptr::null(),
+                &mut handle,
+                &mut disposition,
+            )
+        })?;
+        Ok((Self { handle, owned: true }, disposition))
+    }
+    fn set_value(&self, name: &str, value: &str) -> io::Result<()> {
+        let wide_name = reg_wide(name);
+        let lp_name = if name.is_empty() { std::ptr::null() } else { wide_name.as_ptr() };
+        let wide_value = reg_wide(value);
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(wide_value.as_ptr().cast::<u8>(), wide_value.len() * 2)
+        };
+        reg_check(unsafe {
+            RegSetValueExW(self.handle, lp_name, 0, 1, bytes.as_ptr(), bytes.len() as u32)
+        })
+    }
+    fn get_value(&self, name: &str) -> io::Result<String> {
+        let wide_name = reg_wide(name);
+        let lp_name = if name.is_empty() { std::ptr::null() } else { wide_name.as_ptr() };
+        let mut vtype: u32 = 0;
+        let mut size: u32 = 0;
+        reg_check(unsafe {
+            RegQueryValueExW(self.handle, lp_name, std::ptr::null_mut(), &mut vtype, std::ptr::null_mut(), &mut size)
+        })?;
+        let mut buf = vec![0u8; size as usize];
+        reg_check(unsafe {
+            RegQueryValueExW(self.handle, lp_name, std::ptr::null_mut(), &mut vtype, buf.as_mut_ptr(), &mut size)
+        })?;
+        buf.truncate(size as usize);
+        let mut wide: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
+        if wide.last() == Some(&0) {
+            wide.pop();
+        }
+        Ok(String::from_utf16_lossy(&wide))
+    }
+    fn delete_subkey_all(&self, path: &str) -> io::Result<()> {
+        let wide_path = reg_wide(path);
+        reg_check(unsafe { RegDeleteTreeW(self.handle, wide_path.as_ptr()) })
+    }
+}
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if self.owned && !self.handle.is_null() {
+            unsafe {
+                RegCloseKey(self.handle);
+            }
+        }
+    }
+}
+
 
 const EXE: &str = env!("CARGO_BIN_EXE_BamZip");
 
+/// 시험용 임시 디렉터리이다. 확인이 끝나면 지운다.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempdir() -> TempDir {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("bamzip-cli-test-{}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return TempDir(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("임시 디렉터리를 만들 수 없다: {e}"),
+        }
+    }
+}
+
+
 /// 테스트 하나의 작업 공간과 레지스트리 샌드박스.
 struct Sandbox {
-    dir: tempfile::TempDir,
+    dir: TempDir,
     reg_root: String,
 }
 
@@ -29,7 +164,7 @@ impl Sandbox {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: tempdir(),
             reg_root: format!(r"Software\BamZip-Test\{}-{n}", std::process::id()),
         }
     }
@@ -58,7 +193,7 @@ impl Sandbox {
 
     fn reg_get(&self, path: &str, name: &str) -> Option<String> {
         self.reg()
-            .open_subkey(format!(r"{}\{path}", self.reg_root))
+            .open_subkey(&format!(r"{}\{path}", self.reg_root))
             .ok()?
             .get_value(name)
             .ok()
@@ -68,9 +203,9 @@ impl Sandbox {
         let (group, name) = key.split_once('/').unwrap();
         let (k, _) = self
             .reg()
-            .create_subkey(format!(r"{}\Software\BamZip\BamZip\{group}", self.reg_root))
+            .create_subkey(&format!(r"{}\Software\BamZip\BamZip\{group}", self.reg_root))
             .unwrap();
-        k.set_value(name, &value).unwrap();
+        k.set_value(name, value).unwrap();
     }
 }
 
@@ -83,15 +218,15 @@ fn register_clears_userchoice_of_removed_program() {
     let choose = |ext: &str, progid: &str| {
         let (k, _) = sb
             .reg()
-            .create_subkey(format!(r"{}\{file_exts}\{ext}\UserChoice", sb.reg_root))
+            .create_subkey(&format!(r"{}\{file_exts}\{ext}\UserChoice", sb.reg_root))
             .unwrap();
-        k.set_value("ProgId", &progid).unwrap();
+        k.set_value("ProgId", progid).unwrap();
     };
     // .zip: 이미 제거된 프로그램. .rar: 아직 설치된 프로그램.
     choose(".zip", "GoneArchiver.zip");
     choose(".rar", "LiveArchiver.rar");
     sb.reg()
-        .create_subkey(format!(
+        .create_subkey(&format!(
             r"{}\Software\Classes\LiveArchiver.rar",
             sb.reg_root
         ))
@@ -390,6 +525,41 @@ fn password_flow() {
 }
 
 #[test]
+fn split_compress_volume() {
+    let sb = Sandbox::new();
+    let src = make_tree(sb.path());
+    // 1MB를 넘는 데이터로 분할 압축한다. 패턴이 반복되면 압축이 커져
+    // 볼륨이 하나만 되므로 의사 난수 바이트를 쓴다.
+    let mut state = 0x1234_5678u32;
+    let big: Vec<u8> = (0..2 * 1024 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(src.join("큰파일.bin"), &big).unwrap();
+    let out = sb.run(&["--compress-zip", "--volume-size", "1", arg(&src)]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(sb.path().join("자료.z01").is_file(), "첫 볼륨이 있어야 한다");
+    assert!(sb.path().join("자료.zip").is_file(), "마지막 볼륨이 있어야 한다");
+
+    let stage = sb.path().join("뜯음");
+    fs::create_dir_all(&stage).unwrap();
+    for entry in fs::read_dir(sb.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("자료.z") || name == "자료.zip" {
+            fs::copy(entry.path(), stage.join(name)).unwrap();
+        }
+    }
+    let out = sb.run(&["--extract-to", arg(&stage.join("자료.z01"))]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(fs::read(stage.join("자료").join("큰파일.bin")).unwrap(), big);
+}
+
+#[test]
 fn test_mode_reports_damage() {
     let sb = Sandbox::new();
     let src = make_tree(sb.path());
@@ -620,9 +790,9 @@ fn unregister_restores_previous_association() {
     let sb = Sandbox::new();
     let (k, _) = sb
         .reg()
-        .create_subkey(format!(r"{}\Software\Classes\.zip", sb.reg_root))
+        .create_subkey(&format!(r"{}\Software\Classes\.zip", sb.reg_root))
         .unwrap();
-    k.set_value("", &"CompressedFolder").unwrap();
+    k.set_value("", "CompressedFolder").unwrap();
 
     assert!(sb.run(&["--register"]).status.success());
     assert_eq!(

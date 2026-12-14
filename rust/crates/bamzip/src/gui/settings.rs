@@ -228,7 +228,7 @@ impl Settings {
         }
         ui.add_space(4.0);
         ui.label(RichText::new("파일/폴더를 우클릭하면").strong());
-        ui.label("· BamZip 으로 압축 → 압축하기... / ZIP 으로 압축 / TAR.GZ 로 압축");
+        ui.label("· 밤집으로 압축 → 밤집으로 압축하기... / ZIP 으로 압축 / TAR.GZ 로 압축");
         ui.label(RichText::new("압축 파일을 우클릭하면").strong());
         ui.label("· BamZip → 열기 / 여기에 압축 풀기 / 파일명 폴더에 압축 풀기 / 압축 풀기... / 무결성 검사");
         ui.label(muted("여러 개를 골라도 됩니다. 압축은 하나로 묶고, 압축 풀기는 각각 자기 이름의 폴더로 풉니다."));
@@ -290,7 +290,7 @@ impl Settings {
                 for (key, value) in [
                     (
                         "암호",
-                        "ZIP AES-256 · 7Z AES-256 (읽기·쓰기), ZipCrypto·EGG 암호 (읽기)",
+                        "ZIP (ZIP 2.0 기본·AES-256·AES-192·AES-128), 7Z AES-256 (읽기·쓰기), EGG 암호 (읽기)",
                     ),
                     ("파일명 인코딩", "UTF-8 / CP949 / CP932 / GBK / Big5 자동 판별"),
                 ] {

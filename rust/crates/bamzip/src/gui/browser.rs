@@ -613,7 +613,7 @@ impl Browser {
     }
 
     fn pick_and_compress(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("압축할 파일 선택");
+        let mut dialog = crate::dialogs::FileDialog::new().set_title("압축할 파일 선택");
         if let Some(dir) = crate::config::get("compress/last_dir")
             .parse::<PathBuf>()
             .ok()
@@ -627,7 +627,7 @@ impl Browser {
     }
 
     fn pick_and_open(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = crate::dialogs::FileDialog::new()
             .set_title("압축 파일 열기")
             .add_filter(
                 "압축 파일",

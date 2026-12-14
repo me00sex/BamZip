@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chrono::NaiveDateTime;
+use bamzip_core::NaiveDateTime;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 
 use crate::notify::Kind;
@@ -36,15 +36,182 @@ pub struct Icons {
 
 pub const APP_PNG: &[u8] = icon_bytes!("app");
 
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = i32::from(a) + i32::from(b) - i32::from(c);
+    let pa = (p - i32::from(a)).abs();
+    let pb = (p - i32::from(b)).abs();
+    let pc = (p - i32::from(c)).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// PNG를 RGBA8로 푼다. 인터레이스 PNG는 지원하지 않는다.
+fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let (mut width, mut height) = (0u32, 0u32);
+    let (mut bit_depth, mut color_type, mut interlace) = (8u8, 6u8, 0u8);
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns_alpha: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let start = pos + 8;
+        let end = start.checked_add(len)?;
+        if end + 4 > bytes.len() {
+            return None;
+        }
+        let data = &bytes[start..end];
+        match kind {
+            b"IHDR" => {
+                if len < 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes(data[0..4].try_into().ok()?);
+                height = u32::from_be_bytes(data[4..8].try_into().ok()?);
+                bit_depth = data[8];
+                color_type = data[9];
+                interlace = data[12];
+            }
+            b"PLTE" => {
+                palette = data
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
+            }
+            b"tRNS" => trns_alpha = data.to_vec(),
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = end + 4;
+    }
+    if width == 0 || height == 0 || interlace != 0 || (bit_depth != 8 && bit_depth != 16) {
+        return None;
+    }
+    let channels = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    // zlib 헤더 2바이트를 건너뛰고 raw deflate를 푼다.
+    let mut decoder =
+        ziplib::codec::deflate::DeflateDecoder::new(std::io::Cursor::new(&idat[2..]));
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut raw).ok()?;
+    let step = bit_depth as usize / 8;
+    let raw_bpp = channels * step;
+    let stride = width as usize * raw_bpp;
+    if raw.len() < (stride + 1) * height as usize {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(stride * height as usize);
+    let mut prev = vec![0u8; stride];
+    for y in 0..height as usize {
+        let filter = raw[y * (stride + 1)];
+        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        let mut cur = vec![0u8; stride];
+        for x in 0..stride {
+            let a = if x >= raw_bpp { cur[x - raw_bpp] } else { 0 };
+            let b = prev[x];
+            let c = if x >= raw_bpp { prev[x - raw_bpp] } else { 0 };
+            cur[x] = line[x].wrapping_add(match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => paeth(a, b, c),
+                _ => return None,
+            });
+        }
+        rows.extend_from_slice(&cur);
+        prev = cur;
+    }
+    let sample = |row: &[u8], x: usize, channel: usize| row[(x * channels + channel) * step];
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height as usize {
+        let row = &rows[y * stride..(y + 1) * stride];
+        for x in 0..width as usize {
+            let (r, g, b, a) = match color_type {
+                0 => {
+                    let v = sample(row, x, 0);
+                    (v, v, v, 255)
+                }
+                2 => (sample(row, x, 0), sample(row, x, 1), sample(row, x, 2), 255),
+                3 => {
+                    let index = sample(row, x, 0) as usize;
+                    let [r, g, b] = palette.get(index).copied().unwrap_or([0, 0, 0]);
+                    let a = trns_alpha.get(index).copied().unwrap_or(255);
+                    (r, g, b, a)
+                }
+                4 => {
+                    let v = sample(row, x, 0);
+                    (v, v, v, sample(row, x, 1))
+                }
+                _ => (
+                    sample(row, x, 0),
+                    sample(row, x, 1),
+                    sample(row, x, 2),
+                    sample(row, x, 3),
+                ),
+            };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some((width, height, rgba))
+}
+
+/// 종횡비를 유지한 채 size 안에 들어가도록 쌍선형으로 줄인다(또는 늘이인다).
+fn resize_rgba(width: u32, height: u32, pixels: &[u8], size: u32) -> (u32, u32, Vec<u8>) {
+    let scale = (f64::from(size) / f64::from(width)).min(f64::from(size) / f64::from(height));
+    let new_w = ((f64::from(width) * scale).round() as u32).max(1);
+    let new_h = ((f64::from(height) * scale).round() as u32).max(1);
+    if new_w == width && new_h == height {
+        return (width, height, pixels.to_vec());
+    }
+    let sample = |x: u32, y: u32, channel: usize| -> f64 {
+        f64::from(pixels[((y * width + x) as usize) * 4 + channel])
+    };
+    let mut out = Vec::with_capacity(new_w as usize * new_h as usize * 4);
+    for dy in 0..new_h {
+        let src_y = ((dy as f64 + 0.5) / scale - 0.5).clamp(0.0, f64::from(height - 1));
+        let y0 = src_y.floor() as u32;
+        let y1 = (y0 + 1).min(height - 1);
+        let fy = src_y - f64::from(y0);
+        for dx in 0..new_w {
+            let src_x = ((dx as f64 + 0.5) / scale - 0.5).clamp(0.0, f64::from(width - 1));
+            let x0 = src_x.floor() as u32;
+            let x1 = (x0 + 1).min(width - 1);
+            let fx = src_x - f64::from(x0);
+            for channel in 0..4 {
+                let top = sample(x0, y0, channel) * (1.0 - fx) + sample(x1, y0, channel) * fx;
+                let bottom =
+                    sample(x0, y1, channel) * (1.0 - fx) + sample(x1, y1, channel) * fx;
+                out.push((top * (1.0 - fy) + bottom * fy).round() as u8);
+            }
+        }
+    }
+    (new_w, new_h, out)
+}
+
 fn texture(ctx: &egui::Context, name: &str, bytes: &[u8], size: u32) -> TextureHandle {
-    let image = image::load_from_memory(bytes)
-        .map(|img| {
-            img.resize(size, size, image::imageops::FilterType::Lanczos3)
-                .to_rgba8()
-        })
-        .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
-    let (w, h) = image.dimensions();
-    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
+    let (w, h, pixels) = decode_png_rgba(bytes)
+        .map(|(w, h, pixels)| resize_rgba(w, h, &pixels, size))
+        .unwrap_or_else(|| (1, 1, vec![0, 0, 0, 0]));
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 

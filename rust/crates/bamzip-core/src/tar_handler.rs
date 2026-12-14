@@ -3,14 +3,21 @@
 //! TAR 은 앞에서부터 흘려 읽는 형식이다. 압축까지 씌워져 있으면 중간으로
 //! 건너뛸 수 없으므로, 여러 항목을 꺼낼 때는 스트림을 한 번만 훑으며
 //! 필요한 항목을 만날 때마다 꺼낸다.
+//!
+//! 실제 TAR 처리와 압축 스트림 연결은 벤더링한 ziplib 엔진(bamarc-format)과
+//! bamarc-codec 이 맡고, 이 파일은 인코딩 재해석과 링크 처리 같은 정책을 얹는다.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use chrono::{DateTime, Local, NaiveDateTime};
-use tar::{EntryType, Header, HeaderMode};
+use crate::datetime::NaiveDateTime;
+use ziplib::entry::EntryKind;
+use ziplib::format::tar::{TarReader as EngineTarReader, TarWriter as EngineTarWriter};
+use ziplib::format::{FormatReader as ZFormatReader, FormatWriter as ZFormatWriter};
+use ziplib::{EntryMetadata, FileTimes};
 
 use crate::archive::{ArchiveReader, ArchiveWriter, ExtractJob, ExtractOptions, write_atomically};
 use crate::encoding::{decode_with, detect_archive_encoding};
@@ -92,9 +99,9 @@ fn open_decoder(path: &Path, compression: Compression) -> Result<Box<dyn Read + 
     Ok(match compression {
         Compression::None => Box::new(file),
         // 여러 조각을 이어 붙인 파일(cat a.gz b.gz)도 끝까지 읽는다.
-        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
-        Compression::Xz => Box::new(liblzma::read::XzDecoder::new_multi_decoder(file)),
+        Compression::Gzip => Box::new(bamarc_codec::gzip::MultiGzDecoder::new(file)),
+        Compression::Bzip2 => Box::new(bamarc_codec::bzip2::MultiBzDecoder::new(file)),
+        Compression::Xz => Box::new(bamarc_codec::xz::XzDecoder::new(file)),
     })
 }
 
@@ -105,43 +112,44 @@ fn tar_error(err: io::Error) -> Error {
     }
 }
 
-fn unix_to_local(secs: u64) -> Option<NaiveDateTime> {
-    let dt = DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)?;
-    Some(dt.with_timezone(&Local).naive_local())
+/// 엔진 오류를 BamZip 오류로 바꾼다.
+fn engine_error(err: ziplib::Error) -> Error {
+    match err {
+        ziplib::Error::Io(e) => tar_error(e),
+        other => Error::Archive(format!("TAR 파일을 읽을 수 없습니다: {other}")),
+    }
+}
+
+fn unix_to_local(secs: i64) -> Option<NaiveDateTime> {
+    NaiveDateTime::from_unix_local(secs, 0)
+}
+
+/// 파일의 수정 시각을 TAR 헤더에 넣을 에포크 초값으로.
+fn mtime_secs(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// 스트림에서 읽은 항목 정보. 인코딩을 바꿀 때 다시 쓴다.
 struct RawMember {
     index: usize,
     name: Vec<u8>,
-    kind: EntryType,
+    kind: EntryKind,
     size: u64,
     mtime: Option<NaiveDateTime>,
 }
 
-fn kind_label(kind: EntryType) -> &'static str {
-    if kind.is_dir() {
-        "폴더"
-    } else if kind.is_symlink() {
-        "심볼릭 링크"
-    } else if kind.is_hard_link() {
-        "하드 링크"
-    } else if kind.is_file() || kind == EntryType::Continuous {
-        "파일"
-    } else {
-        "특수"
+fn kind_label(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Directory => "폴더",
+        EntryKind::Symlink => "심볼릭 링크",
+        EntryKind::HardLink => "하드 링크",
+        EntryKind::File => "파일",
+        _ => "특수",
     }
-}
-
-/// tar 의 메타 항목. 실제 파일이 아니라 다음 항목을 설명하는 머리말이다.
-fn is_meta(kind: EntryType) -> bool {
-    matches!(
-        kind,
-        EntryType::XGlobalHeader
-            | EntryType::XHeader
-            | EntryType::GNULongName
-            | EntryType::GNULongLink
-    )
 }
 
 /// "./a/b/" -> "a/b"
@@ -161,31 +169,58 @@ fn normalize_member_name(name: &str) -> String {
     s.trim_end_matches('/').to_owned()
 }
 
+/// 엔진 리더의 현재 항목을 표준 Read 로 읽는 어댑터.
+struct TarEntryRead<'a> {
+    archive: &'a mut EngineTarReader<Box<dyn Read + Send>>,
+}
+
+impl Read for TarEntryRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match ZFormatReader::read(self.archive, buf) {
+            Ok(n) => Ok(n),
+            Err(ziplib::Error::Io(e)) => Err(e),
+            Err(other) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                other.to_string(),
+            )),
+        }
+    }
+}
+
 /// 항목 내용을 dest 에 쓴다.
-fn write_member<R: Read>(
-    member: &mut tar::Entry<'_, R>,
+fn write_member(
+    archive: &mut EngineTarReader<Box<dyn Read + Send>>,
+    meta: &EntryMetadata,
     dest: &Path,
     progress: &mut Progress,
 ) -> Result<()> {
-    let kind = member.header().entry_type();
-    if kind.is_symlink() || kind.is_hard_link() {
+    if matches!(meta.kind, EntryKind::Symlink | EntryKind::HardLink) {
         // 링크는 대상 경로를 텍스트로 남긴다. Windows 에서 링크를 만들려면
         // 관리자 권한이 필요하고, 아카이브 밖을 가리키게 만드는 공격에도 쓰인다.
-        let target = member
-            .link_name_bytes()
-            .map(|b| b.into_owned())
-            .unwrap_or_default();
+        let target: Vec<u8> = archive
+            .last_link_raw()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| {
+                meta.link_target
+                    .as_deref()
+                    .unwrap_or("")
+                    .as_bytes()
+                    .to_vec()
+            });
         fs::write(dest, String::from_utf8_lossy(&target).as_bytes())?;
         return Ok(());
     }
-    if !(kind.is_file() || kind == EntryType::Continuous) {
+    if meta.kind != EntryKind::File {
         return Ok(()); // 장치 파일 등은 건너뛴다
     }
     let mut out = BufWriter::new(File::create(dest)?);
-    copy_with_progress(member, &mut out, progress).map_err(|e| match e {
-        Error::Io(e) => tar_error(e),
-        other => other,
-    })?;
+    {
+        let mut reader = TarEntryRead { archive };
+        copy_with_progress(&mut reader, &mut out, progress).map_err(|e| match e {
+            Error::Io(e) => tar_error(e),
+            other => other,
+        })?;
+    }
     out.flush()?;
     Ok(())
 }
@@ -205,23 +240,24 @@ impl TarReader {
 
     pub fn open(path: &Path) -> Result<Self> {
         let compression = Compression::sniff(path)?;
-        let mut archive = tar::Archive::new(open_decoder(path, compression)?);
+        let mut archive = EngineTarReader::new(open_decoder(path, compression)?);
 
         let mut members = Vec::new();
-        for (index, item) in archive.entries().map_err(tar_error)?.enumerate() {
-            let member = item.map_err(tar_error)?;
-            let header = member.header();
-            let kind = header.entry_type();
-            if is_meta(kind) {
-                continue;
-            }
+        // 엔진은 메타 확장 항목을 드러내지 않으므로 보이는 항목만 센다.
+        let mut visible = 0usize;
+        while let Some(meta) = archive.next_entry().map_err(engine_error)? {
+            let raw_name = archive
+                .last_name_raw()
+                .map(<[u8]>::to_vec)
+                .unwrap_or_else(|| meta.name.as_bytes().to_vec());
             members.push(RawMember {
-                index,
-                name: member.path_bytes().into_owned(),
-                kind,
-                size: member.size(),
-                mtime: header.mtime().ok().and_then(unix_to_local),
+                index: visible,
+                name: raw_name,
+                kind: meta.kind,
+                size: meta.size,
+                mtime: unix_to_local(meta.times.mtime),
             });
+            visible += 1;
         }
 
         // 압축만 된 단일 파일(data.gz)을 tar 로 읽으면 대개 헤더 검사에서
@@ -262,7 +298,7 @@ impl TarReader {
                     // tar 는 항목별 압축 크기가 없다. 원본 크기를 그대로 쓴다.
                     compressed_size: m.size,
                     mtime: m.mtime,
-                    is_dir: m.kind.is_dir(),
+                    is_dir: m.kind == EntryKind::Directory,
                     crc: None,
                     encrypted: false,
                     method: kind_label(m.kind).into(),
@@ -277,14 +313,15 @@ impl TarReader {
     fn with_member<T>(
         &self,
         index: usize,
-        f: impl FnOnce(&mut tar::Entry<'_, Box<dyn Read + Send>>) -> Result<T>,
+        f: impl FnOnce(&mut EngineTarReader<Box<dyn Read + Send>>, &EntryMetadata) -> Result<T>,
     ) -> Result<T> {
-        let mut archive = tar::Archive::new(open_decoder(&self.path, self.compression)?);
-        for (i, item) in archive.entries().map_err(tar_error)?.enumerate() {
-            let mut member = item.map_err(tar_error)?;
+        let mut archive = EngineTarReader::new(open_decoder(&self.path, self.compression)?);
+        let mut i = 0usize;
+        while let Some(meta) = archive.next_entry().map_err(engine_error)? {
             if i == index {
-                return f(&mut member);
+                return f(&mut archive, &meta);
             }
+            i += 1;
         }
         Err(Error::Archive("항목을 찾지 못했습니다.".into()))
     }
@@ -316,14 +353,14 @@ impl ArchiveReader for TarReader {
     }
 
     fn extract_one(&mut self, entry: &Entry, dest: &Path, progress: &mut Progress) -> Result<()> {
-        self.with_member(entry.index, |member| write_member(member, dest, progress))
+        self.with_member(entry.index, |archive, meta| {
+            write_member(archive, meta, dest, progress)
+        })
     }
 
     fn read_bytes(&mut self, entry: &Entry) -> Result<Vec<u8>> {
-        self.with_member(entry.index, |member| {
-            let mut buf = Vec::new();
-            member.read_to_end(&mut buf).map_err(tar_error)?;
-            Ok(buf)
+        self.with_member(entry.index, |archive, _meta| {
+            ZFormatReader::read_to_end(archive).map_err(engine_error)
         })
     }
 
@@ -348,14 +385,16 @@ impl ArchiveReader for TarReader {
 
         let mut wanted: HashMap<usize, &Entry> = targets.iter().map(|e| (e.index, e)).collect();
         if !wanted.is_empty() {
-            let mut archive = tar::Archive::new(open_decoder(&self.path, self.compression)?);
-            for (i, item) in archive.entries().map_err(tar_error)?.enumerate() {
-                let mut member = item.map_err(tar_error)?;
-                let Some(entry) = wanted.remove(&i) else {
+            let mut archive = EngineTarReader::new(open_decoder(&self.path, self.compression)?);
+            let mut i = 0usize;
+            while let Some(meta) = archive.next_entry().map_err(engine_error)? {
+                let idx = i;
+                i += 1;
+                let Some(entry) = wanted.remove(&idx) else {
                     continue;
                 };
                 job.process(entry, |dest, progress| {
-                    write_member(&mut member, dest, progress)
+                    write_member(&mut archive, &meta, dest, progress)
                 })?;
                 if wanted.is_empty() {
                     break;
@@ -377,26 +416,35 @@ impl ArchiveReader for TarReader {
             .sum();
 
         let mut bad = Vec::new();
-        let mut archive = tar::Archive::new(open_decoder(&self.path, self.compression)?);
-        let iter = match archive.entries() {
-            Ok(iter) => iter,
-            Err(e) => return Ok(vec![format!("{}: {e}", self.path.display())]),
-        };
-        for (i, item) in iter.enumerate() {
-            let mut member = match item {
-                Ok(m) => m,
+        let mut archive = EngineTarReader::new(open_decoder(&self.path, self.compression)?);
+        let mut i = 0usize;
+        loop {
+            let meta = match archive.next_entry() {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
                 Err(e) => {
                     // 압축 스트림이 깨지면 그 뒤로는 읽을 수 없다.
-                    bad.push(format!("스트림 손상: {e}"));
+                    bad.push(format!("스트림 손상: {}", engine_error(e)));
                     break;
                 }
             };
-            let Some(entry) = names.get(&i) else { continue };
+            let idx = i;
+            i += 1;
+            let Some(entry) = names.get(&idx) else {
+                continue;
+            };
             if entry.is_dir {
                 continue;
             }
+            let _ = meta;
             progress.set_current(&entry.path);
-            match copy_with_progress(&mut member, &mut io::sink(), progress) {
+            let result = {
+                let mut reader = TarEntryRead {
+                    archive: &mut archive,
+                };
+                copy_with_progress(&mut reader, &mut io::sink(), progress)
+            };
+            match result {
                 Ok(_) => {}
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => {
@@ -405,6 +453,17 @@ impl ArchiveReader for TarReader {
                 }
             }
             progress.advance(0, 1)?;
+        }
+        if bad.is_empty() {
+            // TAR 끝 블록 뒤에 남은 꼬리말까지 읽어 압축 무결성 검사가 마무리되게 한다.
+            let mut inner = archive.into_inner();
+            if let Err(e) = io::copy(&mut inner, &mut io::sink()) {
+                let crate_err = Error::from(e);
+                if crate_err.is_cancelled() {
+                    return Err(crate_err);
+                }
+                bad.push(format!("스트림 손상: {crate_err}"));
+            }
         }
         Ok(bad)
     }
@@ -444,7 +503,7 @@ impl SingleFileReader {
         let mtime = meta
             .modified()
             .ok()
-            .map(|t| DateTime::<Local>::from(t).naive_local());
+            .map(NaiveDateTime::from_system_time_local);
         let name = inner_name(path);
         let entry = Entry {
             path: name.clone(),
@@ -549,6 +608,7 @@ pub struct TarWriter {
     path: PathBuf,
     level: i32,
     compression: Compression,
+    volume_size: Option<u64>,
 }
 
 impl TarWriter {
@@ -557,7 +617,14 @@ impl TarWriter {
             path: path.to_path_buf(),
             level,
             compression: Compression::for_name(path),
+            volume_size: None,
         }
+    }
+
+    /// 분할 크기(바이트). 지정하면 완성 파일을 볼륨으로 나눈다.
+    pub fn volume_size(mut self, size: Option<u64>) -> Self {
+        self.volume_size = size.filter(|s| *s > 0);
+        self
     }
 }
 
@@ -588,15 +655,15 @@ impl ArchiveWriter for TarWriter {
             let out = match compression {
                 Compression::None => build_tar(out, items, progress)?,
                 Compression::Gzip => {
-                    let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(level));
+                    let enc = bamarc_codec::gzip::GzEncoder::new(out, level);
                     build_tar(enc, items, progress)?.finish()?
                 }
                 Compression::Bzip2 => {
-                    let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(level));
+                    let enc = bamarc_codec::bzip2::BzEncoder::new(out, level);
                     build_tar(enc, items, progress)?.finish()?
                 }
                 Compression::Xz => {
-                    let enc = liblzma::write::XzEncoder::new_parallel(out, xz_preset);
+                    let enc = bamarc_codec::xz::XzEncoder::new(out, xz_preset);
                     build_tar(enc, items, progress)?.finish()?
                 }
             };
@@ -604,14 +671,17 @@ impl ArchiveWriter for TarWriter {
                 .map_err(|e| Error::from(e.into_error()))?
                 .sync_all()?;
             Ok(())
-        })
+        })?;
+        if let Some(size) = self.volume_size {
+            ziplib::volume::split_file_named(&self.path, size, ziplib::Format::Tar)
+                .map_err(engine_error)?;
+        }
+        Ok(())
     }
 }
 
 fn build_tar<W: Write>(out: W, items: &[(PathBuf, String)], progress: &mut Progress) -> Result<W> {
-    let mut builder = tar::Builder::new(out);
-    builder.mode(HeaderMode::Complete);
-    builder.follow_symlinks(false);
+    let mut writer = EngineTarWriter::new(out);
 
     for (src, arc) in items {
         progress.check_cancel()?;
@@ -622,26 +692,44 @@ fn build_tar<W: Write>(out: W, items: &[(PathBuf, String)], progress: &mut Progr
         let meta = fs::symlink_metadata(src).map_err(unreadable)?;
 
         if meta.is_dir() {
-            builder.append_dir(arc, src)?;
-        } else if meta.is_file() {
-            let input = File::open(src).map_err(unreadable)?;
-            let mut header = Header::new_gnu();
-            header.set_metadata_in_mode(&meta, HeaderMode::Complete);
-            header.set_size(meta.len());
-            builder.append_data(
-                &mut header,
-                arc,
-                ProgressReader {
-                    inner: input,
-                    progress: &mut *progress,
-                },
-            )?;
+            let mut entry_meta = EntryMetadata::directory(arc.as_str());
+            entry_meta.times = FileTimes::new(mtime_secs(&meta));
+            writer.start_entry(&entry_meta).map_err(engine_error)?;
+            writer.finish_entry().map_err(engine_error)?;
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(src)
+                .map_err(unreadable)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut entry_meta = EntryMetadata::symlink(arc.as_str(), target);
+            entry_meta.times = FileTimes::new(mtime_secs(&meta));
+            writer.start_entry(&entry_meta).map_err(engine_error)?;
+            writer.finish_entry().map_err(engine_error)?;
         } else {
-            builder.append_path_with_name(src, arc)?;
+            let mut entry_meta = EntryMetadata::file(arc.as_str());
+            entry_meta.size = meta.len();
+            entry_meta.times = FileTimes::new(mtime_secs(&meta));
+            writer.start_entry(&entry_meta).map_err(engine_error)?;
+            let input = File::open(src).map_err(unreadable)?;
+            let mut reader = ProgressReader {
+                inner: input,
+                progress: &mut *progress,
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        ZFormatWriter::write(&mut writer, &buf[..n]).map_err(engine_error)?;
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                }
+            }
+            writer.finish_entry().map_err(engine_error)?;
         }
         progress.advance(0, 1)?;
     }
-    Ok(builder.into_inner()?)
+    writer.into_inner().map_err(engine_error)
 }
 
 #[cfg(test)]

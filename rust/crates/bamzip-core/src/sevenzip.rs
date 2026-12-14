@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use chrono::NaiveDateTime;
+use crate::datetime::NaiveDateTime;
 
 use crate::entry::Progress;
 use crate::error::{Error, Result, cancelled};
@@ -24,6 +24,86 @@ fn exe_dir() -> Option<PathBuf> {
         .ok()?
         .parent()
         .map(Path::to_path_buf)
+}
+
+/// 레지스트리 문자열 값을 읽는다(Windows 전용 FFI).
+#[cfg(windows)]
+fn reg_string_value(
+    root: *mut std::ffi::c_void,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use std::ffi::c_void;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            subkey: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut c_void,
+            value_type: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            root,
+            wide(subkey).as_ptr(),
+            0,
+            0x0002_0000, // KEY_QUERY_VALUE
+            &mut handle,
+        ) != 0
+        {
+            return None;
+        }
+        let mut size: u32 = 0;
+        let mut value_type: u32 = 0;
+        let name = wide(value_name);
+        let ok = RegQueryValueExW(
+            handle,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut size,
+        ) == 0
+            && size > 0;
+        let mut buffer = vec![0u8; size as usize];
+        let read_ok = ok
+            && RegQueryValueExW(
+                handle,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buffer.as_mut_ptr(),
+                &mut size,
+            ) == 0;
+        RegCloseKey(handle);
+        if !read_ok || (value_type != 1 && value_type != 2) {
+            return None;
+        }
+        let units: Vec<u16> = buffer
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
 }
 
 /// 7z.exe 가 있을 만한 곳들을 우선순위 순으로 내놓는다.
@@ -46,12 +126,11 @@ fn candidates() -> Vec<PathBuf> {
     // 2) 레지스트리에 등록된 7-Zip 설치 경로
     #[cfg(windows)]
     {
-        use winreg::RegKey;
-        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        const HKEY_CURRENT_USER: *mut std::ffi::c_void = 0x8000_0001usize as *mut std::ffi::c_void;
+        const HKEY_LOCAL_MACHINE: *mut std::ffi::c_void =
+            0x8000_0002usize as *mut std::ffi::c_void;
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-            if let Ok(key) = RegKey::predef(root).open_subkey(r"SOFTWARE\7-Zip")
-                && let Ok(path) = key.get_value::<String, _>("Path")
-            {
+            if let Some(path) = reg_string_value(root, r"SOFTWARE\7-Zip", "Path") {
                 out.push(PathBuf::from(path).join("7z.exe"));
             }
         }

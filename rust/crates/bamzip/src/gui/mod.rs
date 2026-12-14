@@ -272,6 +272,7 @@ pub fn dispatch(requests: Vec<Request>) -> i32 {
                     mode: Mode::Open,
                     paths: vec![rest],
                     password: password.clone(),
+                    volume_size: None,
                 });
             }
             Start::Browse(first, password)
