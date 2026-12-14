@@ -1,0 +1,47 @@
+[package]
+name = "bamarc-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "BamZip format engine vendored from the BamArc ziplib crate"
+
+[lib]
+name = "ziplib"
+path = "src/lib.rs"
+
+[features]
+default = ["encryption", "all-formats", "all-codecs"]
+deflate = []
+deflate64 = []
+bzip2 = []
+lzma = []
+ppmd = []
+zstd = []
+brotli = []
+lz4 = []
+all-codecs = ["deflate", "deflate64", "bzip2", "lzma", "ppmd", "zstd", "brotli", "lz4"]
+fmt-zip = []
+fmt-7z = []
+fmt-tar = []
+fmt-rar = []
+fmt-egg = ["encryption", "deflate64", "lzma"]
+fmt-wim = []
+fmt-cab = []
+fmt-iso = []
+fmt-arj = []
+fmt-lzh = []
+fmt-cpio = []
+fmt-alz = []
+all-formats = [
+    "fmt-zip", "fmt-7z", "fmt-tar", "fmt-rar", "fmt-egg",
+    "fmt-wim", "fmt-cab", "fmt-iso", "fmt-arj", "fmt-lzh",
+    "fmt-cpio", "fmt-alz",
+]
+encryption = []
+sfx = []
+parallel = []
+
+[dependencies]
+
+[dev-dependencies]

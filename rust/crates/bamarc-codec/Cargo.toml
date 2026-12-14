@@ -1,0 +1,10 @@
+[package]
+name = "bamarc-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bamarc-api.workspace = true
+bamarc-crypto.workspace = true

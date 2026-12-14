@@ -1,12 +1,36 @@
 [workspace]
 resolver = "3"
-members = ["crates/bamzip", "crates/bamzip-core"]
+members = [
+    "crates/bamzip",
+    "crates/bamzip-core",
+    "crates/bamarc",
+    "crates/bamarc-api",
+    "crates/bamarc-router",
+    "crates/bamarc-codec",
+    "crates/bamarc-crypto",
+    "crates/bamarc-parallel",
+    "crates/bamarc-backend",
+    "crates/bamarc-format",
+    "crates/bamarc-cli",
+]
 
 [workspace.package]
 version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/me00sex/BamZip"
+rust-version = "1.85"
+
+[workspace.dependencies]
+bamarc-api = { path = "crates/bamarc-api" }
+bamarc-router = { path = "crates/bamarc-router" }
+bamarc-codec = { path = "crates/bamarc-codec" }
+bamarc-crypto = { path = "crates/bamarc-crypto" }
+bamarc-parallel = { path = "crates/bamarc-parallel" }
+bamarc-backend = { path = "crates/bamarc-backend" }
+bamarc = { path = "crates/bamarc" }
+sevenz-rust2 = "0.28"
+unarc-rs = "0.8"
 
 [profile.release]
 # 배포용 exe 는 작을수록 좋다. 우클릭 메뉴로 자주 뜨는 프로그램이라

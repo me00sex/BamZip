@@ -1,0 +1,16 @@
+[package]
+name = "bamarc-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bamarc-api.workspace = true
+bamarc-router.workspace = true
+bamarc-codec.workspace = true
+bamarc-parallel.workspace = true
+bamarc-format = { path = "../bamarc-format" }
+sevenz-rust2.workspace = true
+unarc-rs.workspace = true
+zstd = "0.13"
