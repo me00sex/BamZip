@@ -916,15 +916,12 @@ impl<R: Read> ZstdDecoder<R> {
                     return Err(invalid("리터럴 압축 크기가 맞지 않습니다"));
                 }
                 let mut offset = lh_size;
-                // 압축 크기에는 허프만 표 설명 크기가 포함된다.
-                let mut tree_size = 0usize;
                 let huf_table: std::sync::Arc<HuffmanCode>;
                 if enc_type == 2 {
                     let (table, used) = self.read_huffman_table(&payload[lh_size..])?;
-                    if used > lit_csize {
+                    if lh_size + used + lit_csize > payload.len() {
                         return Err(invalid("허프만 표 크기가 맞지 않습니다"));
                     }
-                    tree_size = used;
                     offset += used;
                     huf_table = std::sync::Arc::new(table);
                     self.prev_huf = Some(huf_table.clone());
@@ -934,8 +931,7 @@ impl<R: Read> ZstdDecoder<R> {
                         .clone()
                         .ok_or_else(|| invalid("이전 허프만 표가 없습니다"))?;
                 }
-                let stream_size = lit_csize - tree_size;
-                let lit_data = &payload[offset..offset + stream_size];
+                let lit_data = &payload[offset..offset + lit_csize];
                 let literals = if single {
                     self.decode_huffman_segment(lit_data, lit_size, &huf_table)?
                 } else {
@@ -945,7 +941,7 @@ impl<R: Read> ZstdDecoder<R> {
                     let s0 = u16::from_le_bytes([lit_data[0], lit_data[1]]) as usize;
                     let s1 = u16::from_le_bytes([lit_data[2], lit_data[3]]) as usize;
                     let s2 = u16::from_le_bytes([lit_data[4], lit_data[5]]) as usize;
-                    let s3 = stream_size
+                    let s3 = lit_csize
                         .checked_sub(6 + s0 + s1 + s2)
                         .ok_or_else(|| invalid("네 흐름 크기가 맞지 않습니다"))?;
                     let quarter = lit_size / 4;
@@ -961,7 +957,7 @@ impl<R: Read> ZstdDecoder<R> {
                     }
                     out
                 };
-                Ok((literals, lh_size + lit_csize))
+                Ok((literals, offset + lit_csize))
             }
             _ => Err(invalid("리터럴 종류가 맞지 않습니다")),
         }

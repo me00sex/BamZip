@@ -12,10 +12,10 @@ use crate::format::Format;
 const SIGNATURES: &[(Format, &[u8], usize)] = &[
     // ZIP local file header: 'P','K',0x03,0x04
     (Format::Zip, b"PK\x03\x04", 4),
-    // Spanned zip: 'P','K',0x07,0x08 (spanning signature)
-    (Format::Zip, b"PK\x07\x08", 4),
     // Empty/ZIP64 zip: 'P','K',0x05,0x06 (end of central dir) or PK\x06\x06
     (Format::Zip, b"PK\x05\x06", 4),
+    // Spanned zip: 'P','K',0x07,0x08 (spanning signature)
+    (Format::Zip, b"PK\x07\x08", 4),
     // 7Z
     (Format::SevenZ, b"\x37\x7A\xBC\xAF\x27\x1C", 6),
     // RAR5: 'R','a','r','!',0x1A,0x07,0x01,0x00

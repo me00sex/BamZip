@@ -275,7 +275,11 @@ impl ArchiveWriter {
             .ok_or_else(|| Error::invalid_state("writer finished"))?;
         w.finish()?;
         drop(w);
-        if let VolumeMode::On { size } = self.options.volume {
+        let volume_size = match self.options.volume {
+            VolumeMode::Off => None,
+            VolumeMode::On { size } | VolumeMode::Memory { size } => Some(size),
+        };
+        if let Some(size) = volume_size {
             crate::volume::split_file_named(&self.path, size, self.format)?;
         }
         Ok(())
@@ -438,8 +442,6 @@ fn open_format_writer<W: Write + Seek + 'static>(
             Box::new(ew)
         }
         #[cfg(feature = "fmt-rar")]
-        #[cfg(feature = "fmt-alz")]
-        Format::Alz => Box::new(alz::AlzWriter::new(w)),
         Format::Rar => Box::new(rar::RarWriter::new(w)),
         #[cfg(feature = "fmt-arj")]
         Format::Arj => Box::new(arj::ArjWriter::new(w)),

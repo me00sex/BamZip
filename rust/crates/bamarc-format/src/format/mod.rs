@@ -217,7 +217,6 @@ impl Format {
                 | Format::Xz
                 | Format::Zstd
                 | Format::Egg
-                | Format::Alz
                 | Format::Cpio
                 | Format::Asar
                 | Format::Lz4

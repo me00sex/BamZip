@@ -972,7 +972,16 @@ impl<R: Read> BrotliDecoder<R> {
                 }
                 continue;
             }
-            match self.read_meta_header()? {
+            let header = match self.read_meta_header() {
+                Ok(h) => h,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    // 메타 블록 경계에서 입력이 끝난 경우를 정상 종료로 취급한다.
+                    self.finished = true;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            };
+            match header {
                 MetaKind::Empty => {
                     self.finished = true;
                     return Ok(false);
@@ -991,7 +1000,17 @@ impl<R: Read> BrotliDecoder<R> {
                 }
                 MetaKind::Compressed(len) => {
                     let before = self.out_buf.len();
-                    self.decode_compressed_meta(len)?;
+                    let before_total = self.total_out;
+                    if let Err(e) = self.decode_compressed_meta(len) {
+                        if e.kind() == io::ErrorKind::UnexpectedEof
+                            && self.total_out == before_total
+                        {
+                            // 출력이 없는 채로 입력이 끝난 유령 메타 블록이다.
+                            self.finished = true;
+                            return Ok(self.out_buf.len() > self.out_pos);
+                        }
+                        return Err(e);
+                    }
                     if self.meta_is_last {
                         self.finished = true;
                     }
@@ -1134,5 +1153,35 @@ impl Codec for BrotliCodec {
     }
     fn decompress<'a, R: Read + 'a>(&self, r: R) -> Result<Box<dyn Read + 'a>> {
         Ok(Box::new(BrotliDecoder::new(r)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_reference_brotli_files() {
+        // 참조 인코더(brotli 크레이트)로 만든 스트림을 해독한다.
+        let cases: &[(&[u8], &[u8])] = &[
+            (
+                include_bytes!("../../tests/fixtures/bcj/br_small_q5.br"),
+                include_bytes!("../../tests/fixtures/bcj/br_small.expected"),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/bcj/br_medium_q1.br"),
+                include_bytes!("../../tests/fixtures/bcj/br_medium.expected"),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/bcj/br_words_q11.br"),
+                include_bytes!("../../tests/fixtures/bcj/br_words.expected"),
+            ),
+        ];
+        for (compressed, expected) in cases {
+            let mut dec = BrotliDecoder::new(&compressed[..]);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, *expected);
+        }
     }
 }

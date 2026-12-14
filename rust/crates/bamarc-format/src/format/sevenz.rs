@@ -3,9 +3,8 @@
 //! This is a self-contained implementation of the 7z container: signature
 //! header, optional encoded header, streams info (pack info, folders with
 //! coder chains, substreams), files info, and the common coders (Copy,
-//! LZMA1, LZMA2, Delta, x86 BCJ, BZip2, Deflate, Deflate64, Zstd and
-//! AES-256).  PPMd, BCJ2 and the non-x86 BCJ filters are reported as
-//! unsupported.
+//! LZMA1, LZMA2, Delta, BCJ and BCJ2 filters, BZip2, Deflate, Deflate64,
+//! Zstd, Brotli, LZ4, Lizard, PPMd7 and AES-256).
 //!
 //! Entries are decoded eagerly (the whole archive is decoded once and each
 //! entry is handed out from memory).
@@ -1447,6 +1446,55 @@ fn decode_coder(coder: &SzCoder, input: &[u8], out_size: u64, password: Option<&
             out.truncate(out_size as usize);
             Ok(out)
         }
+        [0x03, 0x03, 0x02, 0x05] => {
+            // PowerPC BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_ppc_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x03, 0x03, 0x04, 0x01] => {
+            // IA-64 BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_ia64_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x03, 0x03, 0x05, 0x01] => {
+            // ARM BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_arm_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x0A] => {
+            // ARM64 BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_arm64_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x03, 0x03, 0x07, 0x01] => {
+            // ARM Thumb BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_arm_thumb_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x03, 0x03, 0x08, 0x05] => {
+            // SPARC BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_sparc_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x0B] => {
+            // RISC-V BCJ 필터이다.
+            let mut out = input.to_vec();
+            bcj_riscv_decode(&mut out);
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
         [0x04, 0x02, 0x02] => {
             // BZip2 코더이다.
             let mut decoder = crate::codec::bzip2::BzDecoder::new(input);
@@ -1480,6 +1528,68 @@ fn decode_coder(coder: &SzCoder, input: &[u8], out_size: u64, password: Option<&
             out.truncate(out_size as usize);
             Ok(out)
         }
+        [0x04, 0xF7, 0x11, 0x02] => {
+            // Brotli 코더이다. zstdmt식 건너뜀 프레임이 붙을 수 있다.
+            let mut out = Vec::new();
+            let mut rest = input;
+            loop {
+                if rest.len() >= 4 && rest[0..4] == [0x50, 0x2A, 0x4D, 0x18] {
+                    if rest.len() < 16 {
+                        return Err(Error::corrupted("7z: brotli frame header truncated"));
+                    }
+                    let skip_size = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                    if skip_size != 8 || rest[12..14] != [0x42, 0x52] {
+                        return Err(Error::corrupted("7z: brotli frame header invalid"));
+                    }
+                    let comp_size = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+                    if rest.len() < 16 + comp_size {
+                        return Err(Error::corrupted("7z: brotli frame truncated"));
+                    }
+                    let mut decoder =
+                        crate::codec::brotli::BrotliDecoder::new(&rest[16..16 + comp_size]);
+                    decoder.read_to_end(&mut out)?;
+                    rest = &rest[16 + comp_size..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                } else {
+                    let mut decoder = crate::codec::brotli::BrotliDecoder::new(rest);
+                    decoder.read_to_end(&mut out)?;
+                    break;
+                }
+            }
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x04, 0xF7, 0x11, 0x04] => {
+            // LZ4 프레임 코더이다.
+            let mut decoder = crate::codec::lz4_frame::FrameDecoder::new(input);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x04, 0xF7, 0x11, 0x06] => {
+            // Lizard 코더이다.
+            let mut decoder = crate::codec::lizard::LizardReader::new(input);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            out.truncate(out_size as usize);
+            Ok(out)
+        }
+        [0x03, 0x04, 0x01] => {
+            // PPMd 코더이다. 속성은 순서 1바이트와 메모리 크기 4바이트(LE)이다.
+            if coder.props.len() < 5 {
+                return Err(Error::corrupted("7z: short ppmd properties"));
+            }
+            let order = coder.props[0] as u32;
+            let mem_size = u32::from_le_bytes(coder.props[1..5].try_into().unwrap());
+            let mut decoder =
+                crate::codec::ppmd7_impl::Ppmd7Decoder::new(input, order, mem_size)?;
+            let mut out = Vec::new();
+            decoder.take(out_size).read_to_end(&mut out)?;
+            Ok(out)
+        }
         [0x06, 0xF1, 0x07, 0x01] => {
             // AES-256 코더이다.
             let pw = password.ok_or(Error::PasswordRequired)?;
@@ -1487,6 +1597,362 @@ fn decode_coder(coder: &SzCoder, input: &[u8], out_size: u64, password: Option<&
         }
         _ => Err(Error::unsupported_format("7z: unsupported coder")),
     }
+}
+
+// PowerPC BCJ 필터를 되돌린다.
+fn bcj_ppc_decode(buf: &mut [u8]) {
+    if buf.len() < 4 {
+        return;
+    }
+    let end = buf.len() - 4;
+    let mut i = 0usize;
+    while i <= end {
+        let b3 = buf[i + 3] as i32;
+        let b0 = buf[i] as i32;
+        if (b0 & 0xFC) == 0x48 && (b3 & 0x03) == 0x01 {
+            let b2 = buf[i + 2] as i32;
+            let b1 = buf[i + 1] as i32;
+            let src = ((b0 & 0x03) << 24) | ((b1 & 0xFF) << 16) | ((b2 & 0xFF) << 8) | (b3 & 0xFC);
+            let dest = src.wrapping_sub(i as i32);
+            buf[i] = (0x48 | ((dest >> 24) & 0x03)) as u8;
+            buf[i + 1] = (dest >> 16) as u8;
+            buf[i + 2] = (dest >> 8) as u8;
+            buf[i + 3] = ((b3 & 0x03) | dest) as u8;
+        }
+        i += 4;
+    }
+}
+
+// SPARC BCJ 필터를 되돌린다.
+fn bcj_sparc_decode(buf: &mut [u8]) {
+    if buf.len() < 4 {
+        return;
+    }
+    let end = buf.len() - 4;
+    let mut i = 0usize;
+    while i <= end {
+        let b0 = buf[i] as i32;
+        let b1 = buf[i + 1] as i32;
+        if (b0 == 0x40 && (b1 & 0xC0) == 0x00) || (b0 == 0x7F && (b1 & 0xC0) == 0xC0) {
+            let b2 = buf[i + 2] as i32;
+            let b3 = buf[i + 3] as i32;
+            let src = ((b0 & 0xFF) << 24) | ((b1 & 0xFF) << 16) | ((b2 & 0xFF) << 8) | (b3 & 0xFF);
+            let dest = (src << 2).wrapping_sub(i as i32) >> 2;
+            let dest = (((0 - ((dest >> 22) & 1)) << 22) & 0x3FFF_FFFF)
+                | (dest & 0x3F_FFFF)
+                | 0x4000_0000;
+            buf[i] = (dest >> 24) as u8;
+            buf[i + 1] = (dest >> 16) as u8;
+            buf[i + 2] = (dest >> 8) as u8;
+            buf[i + 3] = dest as u8;
+        }
+        i += 4;
+    }
+}
+
+// ARM BCJ 필터를 되돌린다.
+fn bcj_arm_decode(buf: &mut [u8]) {
+    if buf.len() < 4 {
+        return;
+    }
+    let end = buf.len() - 4;
+    let mut i = 0usize;
+    while i <= end {
+        if buf[i + 3] == 0xEB {
+            let b2 = buf[i + 2] as i32;
+            let b1 = buf[i + 1] as i32;
+            let b0 = buf[i] as i32;
+            let src = ((b2 << 16) | (b1 << 8) | b0) << 2;
+            let dest = src.wrapping_sub((i + 8) as i32) >> 2;
+            buf[i + 2] = ((dest >> 16) & 0xFF) as u8;
+            buf[i + 1] = ((dest >> 8) & 0xFF) as u8;
+            buf[i] = (dest & 0xFF) as u8;
+        }
+        i += 4;
+    }
+}
+
+// ARM Thumb BCJ 필터를 되돌린다.
+fn bcj_arm_thumb_decode(buf: &mut [u8]) {
+    if buf.len() < 4 {
+        return;
+    }
+    let end = buf.len() - 4;
+    let mut i = 0usize;
+    while i <= end {
+        let b1 = buf[i + 1] as i32;
+        let b3 = buf[i + 3] as i32;
+        if (b3 & 0xF8) == 0xF8 && (b1 & 0xF8) == 0xF0 {
+            let b2 = buf[i + 2] as i32;
+            let b0 = buf[i] as i32;
+            let src = ((b1 & 0x07) << 19) | ((b0 & 0xFF) << 11) | ((b3 & 0x07) << 8) | (b2 & 0xFF);
+            let dest = (src << 1).wrapping_sub((i + 4) as i32) >> 1;
+            buf[i + 1] = (0xF0 | ((dest >> 19) & 0x07)) as u8;
+            buf[i] = (dest >> 11) as u8;
+            buf[i + 3] = (0xF8 | ((dest >> 8) & 0x07)) as u8;
+            buf[i + 2] = (dest & 0xFF) as u8;
+            i += 2;
+        }
+        i += 2;
+    }
+}
+
+// ARM64 BCJ 필터를 되돌린다.
+fn bcj_arm64_decode(buf: &mut [u8]) {
+    if buf.len() < 4 {
+        return;
+    }
+    let end = buf.len() - 4;
+    let mut i = 0usize;
+    while i <= end {
+        let src = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as i32;
+        let p = i as i32;
+        // BL
+        if ((src >> 26) & 0x3F) == 0x25 {
+            let dest_adr = src.wrapping_sub(p >> 2);
+            let dest = (dest_adr & 0x03FF_FFFF) | (0x94 << 24);
+            buf[i..i + 4].copy_from_slice(&dest.to_le_bytes());
+        }
+        // ADRP
+        if ((src >> 24) & 0x9F) == 0x90 {
+            let addr = ((src >> 29) & 3) | ((src >> 3) & 0x001F_FFFC);
+            if addr.wrapping_add(0x0002_0000) & 0x001C_0000 == 0 {
+                let base = (0x90 << 24) | (src & 0x1F);
+                let addr = addr.wrapping_sub(p >> 12);
+                let dest = base
+                    | ((addr & 3) << 29)
+                    | ((addr & 0x0003_FFFC) << 3)
+                    | (0i32.wrapping_sub(addr & 0x0002_0000) & 0x00E0_0000);
+                buf[i..i + 4].copy_from_slice(&dest.to_le_bytes());
+            }
+        }
+        i += 4;
+    }
+}
+
+// IA-64 BCJ 필터를 되돌린다.
+fn bcj_ia64_decode(buf: &mut [u8]) {
+    const BRANCH_TABLE: [u32; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4,
+        0, 0,
+    ];
+    if buf.len() < 16 {
+        return;
+    }
+    let end = buf.len() - 16;
+    let mut i = 0usize;
+    while i <= end {
+        let mask = BRANCH_TABLE[(buf[i] & 0x1F) as usize];
+        for slot in 0..3 {
+            if (mask >> slot) & 1 == 0 {
+                continue;
+            }
+            let bit_pos = 5 + slot * 41;
+            let byte_pos = bit_pos >> 3;
+            let bit_res = bit_pos & 7;
+            let mut instr: u64 = 0;
+            for j in 0..6 {
+                if i + byte_pos + j < buf.len() {
+                    instr |= (buf[i + byte_pos + j] as u64) << (8 * j);
+                }
+            }
+            let instr_norm = instr >> bit_res;
+            if ((instr_norm >> 37) & 0x0F) != 0x05 || ((instr_norm >> 9) & 0x07) != 0x00 {
+                continue;
+            }
+            let mut src = ((instr_norm >> 13) & 0x0F_FFFF) as i32;
+            src |= (((instr_norm >> 36) & 1) as i32) << 20;
+            src <<= 4;
+            let dest = src.wrapping_sub(i as i32);
+            let dest = (dest as u32) >> 4;
+            let mut instr_norm = instr_norm;
+            instr_norm &= !(0x8F_FFFFu64 << 13);
+            instr_norm |= ((dest & 0x0F_FFFF) as u64) << 13;
+            instr_norm |= ((dest & 0x10_0000) as u64) << (36 - 20);
+            let mut instr = instr & ((1u64 << bit_res) - 1);
+            instr |= instr_norm << bit_res;
+            for j in 0..6 {
+                if i + byte_pos + j < buf.len() {
+                    buf[i + byte_pos + j] = (instr >> (8 * j)) as u8;
+                }
+            }
+        }
+        i += 16;
+    }
+}
+
+// RISC-V BCJ 필터를 되돌린다.
+fn bcj_riscv_decode(buf: &mut [u8]) {
+    if buf.len() < 8 {
+        return;
+    }
+    let end = buf.len() - 8;
+    let mut i = 0usize;
+    while i <= end {
+        let inst = buf[i] as u32;
+        if inst == 0xEF {
+            // JAL
+            let b1 = buf[i + 1] as u32;
+            if b1 & 0x0D != 0 {
+                i += 2;
+                continue;
+            }
+            let b2 = buf[i + 2] as u32;
+            let b3 = buf[i + 3] as u32;
+            let pc = i as i32;
+            let addr = (((b1 & 0xF0) << 13) | (b2 << 9) | (b3 << 1)) as i32;
+            let addr = addr.wrapping_sub(pc);
+            buf[i + 1] = ((b1 & 0x0F) | ((addr as u32 >> 8) & 0xF0)) as u8;
+            buf[i + 2] =
+                (((addr >> 16) & 0x0F) | ((addr >> 7) & 0x10) | ((addr << 4) & 0xE0)) as u8;
+            buf[i + 3] = (((addr >> 4) & 0x7F) | ((addr >> 13) & 0x80)) as u8;
+            i += 4;
+        } else if inst & 0x7F == 0x17 {
+            // AUIPC
+            let mut inst_full = inst
+                | ((buf[i + 1] as u32) << 8)
+                | ((buf[i + 2] as u32) << 16)
+                | ((buf[i + 3] as u32) << 24);
+            let inst2 = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+            if inst_full & 0xE80 != 0 {
+                if (((inst_full << 8) ^ inst2) & 0xF8003) != 3 {
+                    i += 6;
+                    continue;
+                }
+                let addr = ((inst_full & 0xFFFF_F000) as i32).wrapping_add((inst2 >> 20) as i32);
+                inst_full = 0x17 | (2 << 7) | (inst2 << 12);
+                buf[i..i + 4].copy_from_slice(&inst_full.to_le_bytes());
+                buf[i + 4..i + 8].copy_from_slice(&addr.to_le_bytes());
+            } else {
+                let fake_rs1 = inst_full >> 27;
+                if (inst_full.wrapping_sub(0x3100) & 0x3F80) >= (fake_rs1 & 0x1D) {
+                    i += 4;
+                    continue;
+                }
+                let addr = i32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+                let addr = addr.wrapping_sub(i as i32);
+                let inst2_rs1 = inst_full >> 27;
+                let new_inst2 = (inst_full >> 12) | ((addr as u32) << 20);
+                inst_full = 0x17
+                    | (inst2_rs1 << 7)
+                    | ((addr.wrapping_add(0x800) as u32) & 0xFFFF_F000);
+                buf[i..i + 4].copy_from_slice(&inst_full.to_le_bytes());
+                buf[i + 4..i + 8].copy_from_slice(&new_inst2.to_le_bytes());
+            }
+            i += 8;
+        } else {
+            i += 2;
+        }
+    }
+}
+
+/// BCJ2 디코더. 메인·호출·점프·RC 네 스트림을 합쳐 원본을 만든다.
+fn decode_bcj2(
+    main: &[u8],
+    call: &[u8],
+    jump: &[u8],
+    rc: &[u8],
+    out_size: u64,
+) -> Result<Vec<u8>> {
+    let mut rc_pos = 0usize;
+    let mut code: u32 = 0;
+    for _ in 0..5 {
+        if rc_pos >= rc.len() {
+            return Err(Error::corrupted("7z: bcj2 rc truncated"));
+        }
+        code = (code << 8) | rc[rc_pos] as u32;
+        rc_pos += 1;
+    }
+    if code == 0xFFFF_FFFF {
+        return Err(Error::corrupted("7z: bcj2 rc init"));
+    }
+    let mut range: u32 = 0xFFFF_FFFF;
+    let mut probs = [1024u16; 258];
+    let mut out: Vec<u8> = Vec::new();
+    let mut main_pos = 0usize;
+    let mut call_pos = 0usize;
+    let mut jump_pos = 0usize;
+
+    macro_rules! normalize {
+        () => {
+            if range < (1 << 24) {
+                if rc_pos >= rc.len() {
+                    return Err(Error::corrupted("7z: bcj2 rc truncated"));
+                }
+                range <<= 8;
+                code = (code << 8) | rc[rc_pos] as u32;
+                rc_pos += 1;
+            }
+        };
+    }
+
+    while main_pos < main.len() {
+        let b = main[main_pos];
+        let prev = out.last().copied().unwrap_or(0);
+        let is_marker = (b & 0xFE) == 0xE8 || (prev == 0x0F && (b & 0xF0) == 0x80);
+        out.push(b);
+        main_pos += 1;
+        if !is_marker {
+            continue;
+        }
+        normalize!();
+        let prob_idx = if b == 0xE8 {
+            2 + prev as usize
+        } else if b == 0xE9 {
+            1
+        } else {
+            0
+        };
+        let prob = probs[prob_idx];
+        let bound = (range >> 11) * prob as u32;
+        if code < bound {
+            range = bound;
+            probs[prob_idx] = prob + ((2048 - prob) >> 5);
+            continue;
+        }
+        range -= bound;
+        code -= bound;
+        probs[prob_idx] = prob - (prob >> 5);
+        if b != 0xE8 && b != 0xE9 {
+            return Err(Error::corrupted("7z: bcj2 escaped marker converted"));
+        }
+
+        let (stream, spos) = if b == 0xE8 {
+            (call, &mut call_pos)
+        } else {
+            (jump, &mut jump_pos)
+        };
+        if *spos + 4 > stream.len() {
+            return Err(Error::corrupted("7z: bcj2 address truncated"));
+        }
+        let addr = u32::from_be_bytes(stream[*spos..*spos + 4].try_into().unwrap());
+        *spos += 4;
+        let ip = out.len() as u32 + 4;
+        let val = addr.wrapping_sub(ip);
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+
+    while range < (1 << 24) && rc_pos < rc.len() {
+        range <<= 8;
+        code = (code << 8) | rc[rc_pos] as u32;
+        rc_pos += 1;
+    }
+    eprintln!(
+        "bcj2 end: main_pos={main_pos}/{} call_pos={call_pos}/{} jump_pos={jump_pos}/{} rc_pos={rc_pos}/{} code={code:#010x} out={}",
+        main.len(),
+        call.len(),
+        jump.len(),
+        rc.len(),
+        out.len()
+    );
+    if code != 0 {
+        return Err(Error::corrupted("7z: bcj2 rc flush"));
+    }
+    if call_pos != call.len() || jump_pos != jump.len() {
+        return Err(Error::corrupted("7z: bcj2 address streams not consumed"));
+    }
+    out.truncate(out_size as usize);
+    Ok(out)
 }
 
 // 폴더 하나를 푼다.
@@ -1518,6 +1984,34 @@ fn decode_folder(
             cur_in += coder.num_in;
             cur_out += coder.num_out;
             if done[ci] {
+                continue;
+            }
+            if coder.id == [0x03, 0x03, 0x01, 0x1B] {
+                // BCJ2는 네 입력과 네 출력을 가지며 첫 출력만 의미가 있다.
+                if coder.num_in != 4 || coder.num_out != 4 {
+                    return Err(Error::corrupted("7z: bcj2 stream count"));
+                }
+                let inputs: Vec<&Vec<u8>> = (0..4)
+                    .filter_map(|k| in_data.get(coder_in + k).and_then(|v| v.as_ref()))
+                    .collect();
+                if inputs.len() < 4 {
+                    continue;
+                }
+                let out_size = folder.unpack_sizes.get(coder_out).copied().unwrap_or(0);
+                let decoded = decode_bcj2(
+                    inputs[0],
+                    inputs[1],
+                    inputs[2],
+                    inputs[3],
+                    out_size,
+                )?;
+                out_data[coder_out] = Some(decoded);
+                for slot in coder_out + 1..coder_out + 4 {
+                    out_data[slot] = Some(Vec::new());
+                }
+                done[ci] = true;
+                remaining -= 1;
+                progressed = true;
                 continue;
             }
             if coder.num_in != 1 || coder.num_out != 1 {
@@ -1728,10 +2222,98 @@ mod tests {
     }
 
     #[test]
-    fn ppmd_fixture_is_unsupported() {
-        // PPMd 코더는 아직 지원하지 않으므로 명시적 오류가 납니다.
+    fn bcj_filters_decode_oracle_vectors() {
+        // 참조 인코더(lzma-rust2 BCJ writer)로 만든 자료를 되돌린다.
+        fn check(enc: &[u8], orig: &[u8], decode: fn(&mut [u8])) {
+            let mut buf = enc.to_vec();
+            decode(&mut buf);
+            assert_eq!(buf, orig);
+        }
+        check(
+            include_bytes!("../../tests/fixtures/bcj/ppc.enc"),
+            include_bytes!("../../tests/fixtures/bcj/ppc.orig"),
+            bcj_ppc_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/sparc.enc"),
+            include_bytes!("../../tests/fixtures/bcj/sparc.orig"),
+            bcj_sparc_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/arm.enc"),
+            include_bytes!("../../tests/fixtures/bcj/arm.orig"),
+            bcj_arm_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/armthumb.enc"),
+            include_bytes!("../../tests/fixtures/bcj/armthumb.orig"),
+            bcj_arm_thumb_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/arm64.enc"),
+            include_bytes!("../../tests/fixtures/bcj/arm64.orig"),
+            bcj_arm64_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/ia64.enc"),
+            include_bytes!("../../tests/fixtures/bcj/ia64.orig"),
+            bcj_ia64_decode,
+        );
+        check(
+            include_bytes!("../../tests/fixtures/bcj/riscv.enc"),
+            include_bytes!("../../tests/fixtures/bcj/riscv.orig"),
+            bcj_riscv_decode,
+        );
+    }
+
+    #[test]
+    fn bcj2_decodes_oracle_streams() {
+        let orig = include_bytes!("../../tests/fixtures/bcj/bcj2.orig");
+        let decoded = decode_bcj2(
+            include_bytes!("../../tests/fixtures/bcj/bcj2.stream0"),
+            include_bytes!("../../tests/fixtures/bcj/bcj2.stream1"),
+            include_bytes!("../../tests/fixtures/bcj/bcj2.stream2"),
+            include_bytes!("../../tests/fixtures/bcj/bcj2.stream3"),
+            orig.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(decoded, orig);
+    }
+
+    #[test]
+    fn reads_brotli_lz4_bcj_archives() {
+        // 참조 인코더(sevenz-rust2)로 만든 Brotli/LZ4/BCJ 아카이브를 읽는다.
+        let expected: Vec<u8> = (0..50_000u32)
+            .map(|i| {
+                let v = (i.wrapping_mul(2654435761) >> 24) as u8;
+                if i % 97 == 0 { b'\n' } else { v }
+            })
+            .collect();
+        let cases: &[&[u8]] = &[
+            include_bytes!("../../tests/fixtures/bcj/brotli.7z"),
+            include_bytes!("../../tests/fixtures/bcj/lz4.7z"),
+            include_bytes!("../../tests/fixtures/bcj/bcjarm.7z"),
+            include_bytes!("../../tests/fixtures/bcj/bcjppc.7z"),
+        ];
+        for bytes in cases {
+            let entries = read_all(bytes);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, "data.bin");
+            assert_eq!(entries[0].1, expected);
+        }
+    }
+
+    #[test]
+    fn reads_ppmd_fixture() {
+        // 참조 인코더가 만든 PPMd 자료를 해독한다.
         let bytes = include_bytes!("../../tests/fixtures/lipsum_7z_ppmd.7z");
-        assert!(SevenZReader::new(Cursor::new(&bytes[..])).is_err());
+        let entries = read_all(bytes);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "lorem_ipsum.txt");
+        assert_eq!(
+            entries[0].1,
+            include_bytes!("../../tests/fixtures/lipsum_7z_ppmd.expected")
+        );
     }
 
     #[test]

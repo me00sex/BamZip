@@ -31,6 +31,13 @@ pub mod lzma;
 pub mod lzma_impl;
 #[cfg(feature = "ppmd")]
 pub mod ppmd;
+pub mod ppmd7_impl;
+pub mod rar15_impl;
+pub mod rar_crypto;
+pub mod rar20_impl;
+pub mod rar_ppmd;
+pub mod rar29_impl;
+pub mod rarvm_impl;
 pub mod ppmd_impl;
 pub mod store;
 pub mod xz;

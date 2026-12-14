@@ -19,6 +19,8 @@ pub const RAR5_SIGNATURE: [u8; 8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0
 
 /// RAR4 signature.
 pub const RAR4_SIGNATURE: [u8; 7] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
+/// RAR 1.3 signature.
+pub const RAR13_SIGNATURE: [u8; 4] = [0x52, 0x45, 0x7E, 0x5E];
 
 /// RAR5 archive reader.
 pub struct RarReader<R: Read + Seek> {
@@ -2000,17 +2002,30 @@ struct Rar4Current {
     failure: Option<Error>,
 }
 
-/// RAR4 archive reader. Stored entries are read; compressed entries are
-/// listed with an explicit unsupported failure on read.
+/// RAR4 archive reader. Stored and unpack-15/20/29 compressed entries
+/// are decoded, including encrypted payloads and encrypted headers when
+/// a password is supplied. Split volumes fail explicitly on read.
 pub struct Rar4Reader<R: Read + Seek> {
     inner: R,
     meta: ArchiveMetadata,
     current: Option<Rar4Current>,
     finished: bool,
+    decoder: Option<crate::codec::rar29_impl::Rar29Decoder>,
+    decoder20: Option<crate::codec::rar20_impl::Rar20Decoder>,
+    decoder15: Option<crate::codec::rar15_impl::Rar15Decoder>,
+    solid_archive: bool,
+    decoded_compressed: bool,
+    password: Option<Vec<u8>>,
+    encrypted_headers: bool,
+    header_key_cache: Option<([u8; 8], [u8; 16], [u8; 16])>,
 }
 
 impl<R: Read + Seek> Rar4Reader<R> {
-    pub fn new(mut inner: R) -> Result<Self> {
+    pub fn new(inner: R) -> Result<Self> {
+        Self::new_with_password(inner, None)
+    }
+
+    pub fn new_with_password(mut inner: R, password: Option<&[u8]>) -> Result<Self> {
         let mut sig = [0u8; 7];
         inner.read_exact(&mut sig)?;
         if sig != RAR4_SIGNATURE {
@@ -2024,7 +2039,121 @@ impl<R: Read + Seek> Rar4Reader<R> {
             },
             current: None,
             finished: false,
+            decoder: None,
+            decoder20: None,
+            decoder15: None,
+            solid_archive: false,
+            decoded_compressed: false,
+            password: password.map(|pw| pw.to_vec()),
+            encrypted_headers: false,
+            header_key_cache: None,
         })
+    }
+}
+
+// 코멘트를 품은 블록은 고정 부분만 CRC를 검증한다.
+fn rar4_crc_rest_len(block_type: u8, flags: u16, rest: &[u8]) -> usize {
+    match block_type {
+        0x73 if flags & 0x0002 != 0 => 6.min(rest.len()),
+        0x75 => 6.min(rest.len()),
+        0x74 if flags & 0x0008 != 0 && rest.len() >= 25 => {
+            let name_size = u16::from_le_bytes([rest[19], rest[20]]) as usize;
+            let mut end = 25usize;
+            if flags & 0x0100 != 0 {
+                end += 8;
+            }
+            end += name_size;
+            if flags & 0x0400 != 0 {
+                end += 8;
+            }
+            end.min(rest.len())
+        }
+        _ => rest.len(),
+    }
+}
+
+// unpack 버전에 맞는 데이터 암호를 푼다.
+fn decrypt_rar4_data(
+    unp_ver: u8,
+    password: &[u8],
+    salt: Option<[u8; 8]>,
+    data: &mut [u8],
+) -> Result<()> {
+    use crate::codec::rar_crypto::{Rar15Cipher, Rar20Cipher, Rar30Cipher};
+    match unp_ver {
+        15 => {
+            Rar15Cipher::new(password).crypt_in_place(data);
+            Ok(())
+        }
+        20 | 26 => Rar20Cipher::new(password).decrypt_in_place(data),
+        _ => Rar30Cipher::new(password, salt)?.decrypt_in_place(data),
+    }
+}
+
+impl<R: Read + Seek> Rar4Reader<R> {
+    // 암호화 헤더 하나를 읽는다: 솔트 8바이트 + AES-CBC 헤더(16 정렬).
+    fn read_encrypted_header(&mut self) -> Result<Option<(u8, u16, Vec<u8>)>> {
+        use crate::codec::rar_crypto::Rar30Cipher;
+        let Some(password) = self.password.clone() else {
+            return Err(Error::PasswordRequired);
+        };
+        let mut salt = [0u8; 8];
+        match self.inner.read_exact(&mut salt) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(Error::from(e)),
+        }
+        let (key, iv) = match &self.header_key_cache {
+            Some((cached_salt, cached_key, cached_iv)) if *cached_salt == salt => {
+                (*cached_key, *cached_iv)
+            }
+            _ => {
+                let cipher = Rar30Cipher::new(&password, Some(salt))?;
+                let derived = cipher.key_iv();
+                self.header_key_cache = Some((salt, derived.0, derived.1));
+                derived
+            }
+        };
+        let mut cipher = Rar30Cipher::from_key_iv(key, iv);
+        let mut first = [0u8; 16];
+        self.inner
+            .read_exact(&mut first)
+            .map_err(|_| Error::PasswordIncorrect)?;
+        cipher.decrypt_block(&mut first);
+        let head_size = u16::from_le_bytes([first[5], first[6]]) as usize;
+        if head_size < 7 {
+            return Err(Error::PasswordIncorrect);
+        }
+        let encrypted_size = head_size.next_multiple_of(16);
+        let mut header = first.to_vec();
+        let mut remaining = encrypted_size - 16;
+        while remaining > 0 {
+            let take = remaining.min(8192);
+            let mut buf = vec![0u8; take];
+            self.inner
+                .read_exact(&mut buf)
+                .map_err(|_| Error::PasswordIncorrect)?;
+            for block in buf.as_chunks_mut::<16>().0.iter_mut() {
+                cipher.decrypt_block(block);
+            }
+            header.extend_from_slice(&buf);
+            remaining -= take;
+        }
+        header.truncate(head_size);
+        let block_type = header[2];
+        let flags = u16::from_le_bytes([header[3], header[4]]);
+        let rest = header[7..].to_vec();
+        let head_crc = u16::from_le_bytes([header[0], header[1]]);
+        let crc_rest_len = rar4_crc_rest_len(block_type, flags, &rest);
+        let mut crc_input = Vec::with_capacity(head_size - 2);
+        crc_input.extend_from_slice(&header[2..7]);
+        crc_input.extend_from_slice(&rest[..crc_rest_len]);
+        if !matches!(block_type, 0x72 | 0x76 | 0x79)
+            && (crate::util::crc32(&crc_input) & 0xFFFF) as u16 != head_crc
+        {
+            return Err(Error::PasswordIncorrect);
+        }
+        Ok(Some((block_type, flags, rest)))
     }
 }
 
@@ -2034,38 +2163,51 @@ impl<R: Read + Seek> FormatReader for Rar4Reader<R> {
             return Ok(None);
         }
         loop {
-            let mut base = [0u8; 7];
-            match self.inner.read_exact(&mut base) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.finished = true;
-                    return Ok(None);
+            let (block_type, flags, rest) = if self.encrypted_headers {
+                match self.read_encrypted_header()? {
+                    Some(h) => h,
+                    None => {
+                        self.finished = true;
+                        return Ok(None);
+                    }
                 }
-                Err(e) => return Err(Error::from(e)),
-            }
-            let head_crc = u16::from_le_bytes([base[0], base[1]]);
-            let block_type = base[2];
-            let flags = u16::from_le_bytes([base[3], base[4]]);
-            let head_size = u16::from_le_bytes([base[5], base[6]]) as usize;
-            if head_size < 7 {
-                return Err(Error::corrupted("rar: bad RAR4 header size"));
-            }
-            let mut rest = vec![0u8; head_size - 7];
-            self.inner.read_exact(&mut rest)?;
-            let mut crc_input = Vec::with_capacity(head_size - 2);
-            crc_input.extend_from_slice(&base[2..]);
-            crc_input.extend_from_slice(&rest);
-            if (crate::util::crc32(&crc_input) & 0xFFFF) as u16 != head_crc {
-                return Err(Error::invalid_header("rar: RAR4 header crc mismatch"));
-            }
+            } else {
+                let mut base = [0u8; 7];
+                match self.inner.read_exact(&mut base) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                }
+                let head_crc = u16::from_le_bytes([base[0], base[1]]);
+                let block_type = base[2];
+                let flags = u16::from_le_bytes([base[3], base[4]]);
+                let head_size = u16::from_le_bytes([base[5], base[6]]) as usize;
+                if head_size < 7 {
+                    return Err(Error::corrupted("rar: bad RAR4 header size"));
+                }
+                let mut rest = vec![0u8; head_size - 7];
+                self.inner.read_exact(&mut rest)?;
+                let crc_rest_len = rar4_crc_rest_len(block_type, flags, &rest);
+                let mut crc_input = Vec::with_capacity(head_size - 2);
+                crc_input.extend_from_slice(&base[2..]);
+                crc_input.extend_from_slice(&rest[..crc_rest_len]);
+                if !matches!(block_type, 0x72 | 0x76 | 0x79)
+                    && (crate::util::crc32(&crc_input) & 0xFFFF) as u16 != head_crc
+                {
+                    return Err(Error::invalid_header("rar: RAR4 header crc mismatch"));
+                }
+                (block_type, flags, rest)
+            };
             match block_type {
                 0x73 => {
-                    // 메인 헤더이다. 헤더 암호화는 지원하지 않는다.
+                    // 메인 헤더이다. 암호화 헤더 비트가 있으면 이후 블록은 암호화 상태로 읽는다.
                     if flags & 0x0080 != 0 {
-                        return Err(Error::unsupported_format(
-                            "rar: RAR4 encrypted headers not supported",
-                        ));
+                        self.encrypted_headers = true;
                     }
+                    self.solid_archive = flags & 0x0008 != 0;
                     let add_size = if flags & 0x8000 != 0 {
                         if rest.len() < 4 {
                             return Err(Error::corrupted("rar: short RAR4 main header"));
@@ -2092,6 +2234,7 @@ impl<R: Read + Seek> FormatReader for Rar4Reader<R> {
                     let host_os = rest[8];
                     let file_crc = u32::from_le_bytes(rest[9..13].try_into().unwrap());
                     let time = u32::from_le_bytes(rest[13..17].try_into().unwrap());
+                    let unp_ver = rest[17];
                     let method_byte = rest[18];
                     let name_size = u16::from_le_bytes([rest[19], rest[20]]) as usize;
                     let attr = u32::from_le_bytes(rest[21..25].try_into().unwrap());
@@ -2121,35 +2264,197 @@ impl<R: Read + Seek> FormatReader for Rar4Reader<R> {
                     let method = method_byte & 0x07;
                     let encrypted = flags & 0x0004 != 0;
                     let split = flags & 0x0003 != 0;
+                    let file_solid = flags & 0x0010 != 0;
                     let is_dir = name.ends_with('/')
                         || (attr & 0x10 != 0)
                         || (host_os == 3 && attr & 0o170000 == 0o040000);
+                    let salt = if flags & 0x0400 != 0 {
+                        let start = pos + name_size;
+                        if start + 8 > rest.len() {
+                            return Err(Error::corrupted("rar: RAR4 salt out of range"));
+                        }
+                        Some(<[u8; 8]>::try_from(&rest[start..start + 8]).unwrap())
+                    } else {
+                        None
+                    };
+                    // 암호화 항목은 비밀번호가 있으면 데이터를 미리 복호한다.
+                    let mut packed_plain: Option<Vec<u8>> = None;
+                    let mut encrypted_failure: Option<Error> = None;
+                    let mut packed_consumed = false;
+                    if encrypted {
+                        match &self.password {
+                            None => {
+                                encrypted_failure = Some(Error::PasswordRequired);
+                            }
+                            Some(pw) => {
+                                let mut packed = vec![0u8; pack_size as usize];
+                                self.inner.read_exact(&mut packed)?;
+                                packed_consumed = true;
+                                match decrypt_rar4_data(unp_ver, pw, salt, &mut packed) {
+                                    Ok(()) => packed_plain = Some(packed),
+                                    Err(e2) => encrypted_failure = Some(e2),
+                                }
+                            }
+                        }
+                    }
+                    let data_crc_failure = || {
+                        if encrypted {
+                            Error::PasswordIncorrect
+                        } else {
+                            Error::corrupted("rar: RAR4 data crc mismatch")
+                        }
+                    };
 
                     let mut failure: Option<Error> = None;
                     let mut data: Vec<u8> = Vec::new();
-                    if encrypted {
-                        failure = Some(Error::PasswordRequired);
-                        self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+                    if let Some(e2) = encrypted_failure {
+                        failure = Some(e2);
+                        if !packed_consumed {
+                            self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+                        }
                     } else if split {
                         failure = Some(Error::unsupported_format(
                             "rar: RAR4 split volumes not supported",
                         ));
                         self.inner.seek(SeekFrom::Current(pack_size as i64))?;
-                    } else if method != 0 {
-                        failure = Some(Error::unsupported_format(
-                            "rar: RAR4 compressed data not supported",
-                        ));
-                        self.inner.seek(SeekFrom::Current(pack_size as i64))?;
                     } else if is_dir {
                         self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+                    } else if method != 0 && unp_ver == 15 {
+                        let packed = match packed_plain.take() {
+                            Some(p) => p,
+                            None => {
+                                let mut p = vec![0u8; pack_size as usize];
+                                self.inner.read_exact(&mut p)?;
+                                p
+                            }
+                        };
+                        let solid_cont = self.solid_archive
+                            && self.decoded_compressed
+                            && (unp_ver < 20 || file_solid);
+                        let decoder = self
+                            .decoder15
+                            .get_or_insert_with(crate::codec::rar15_impl::Rar15Decoder::new);
+                        let decoded =
+                            decoder.decode_member(&packed, unp_size as usize, solid_cont);
+                        match decoded {
+                            Ok(out) => {
+                                self.decoded_compressed = true;
+                                if out.len() as u64 != unp_size
+                                    || (unp_size > 0
+                                        && crate::util::crc32(&out) != file_crc)
+                                {
+                                    failure =
+                                        Some(data_crc_failure());
+                                }
+                                data = out;
+                            }
+                            Err(e2) => {
+                                failure = Some(if encrypted {
+                                    Error::PasswordIncorrect
+                                } else {
+                                    e2
+                                })
+                            }
+                        }
+                    } else if method != 0 && (unp_ver == 20 || unp_ver == 26) {
+                        let packed = match packed_plain.take() {
+                            Some(p) => p,
+                            None => {
+                                let mut p = vec![0u8; pack_size as usize];
+                                self.inner.read_exact(&mut p)?;
+                                p
+                            }
+                        };
+                        let solid_cont =
+                            self.solid_archive && self.decoded_compressed && file_solid;
+                        let decoder = self
+                            .decoder20
+                            .get_or_insert_with(crate::codec::rar20_impl::Rar20Decoder::new);
+                        let decoded = if solid_cont {
+                            decoder.decode_member(&packed, unp_size as usize)
+                        } else {
+                            decoder.decode_non_solid_member(&packed, unp_size as usize)
+                        };
+                        match decoded {
+                            Ok(out) => {
+                                self.decoded_compressed = true;
+                                if out.len() as u64 != unp_size
+                                    || (unp_size > 0
+                                        && crate::util::crc32(&out) != file_crc)
+                                {
+                                    failure =
+                                        Some(data_crc_failure());
+                                }
+                                data = out;
+                            }
+                            Err(e2) => {
+                                failure = Some(if encrypted {
+                                    Error::PasswordIncorrect
+                                } else {
+                                    e2
+                                })
+                            }
+                        }
+                    } else if method != 0 && unp_ver >= 29 {
+                        let packed = match packed_plain.take() {
+                            Some(p) => p,
+                            None => {
+                                let mut p = vec![0u8; pack_size as usize];
+                                self.inner.read_exact(&mut p)?;
+                                p
+                            }
+                        };
+                        let solid_cont =
+                            self.solid_archive && self.decoded_compressed && file_solid;
+                        let decoder = self
+                            .decoder
+                            .get_or_insert_with(crate::codec::rar29_impl::Rar29Decoder::new);
+                        let decoded = if solid_cont {
+                            decoder.decode_member(&packed, unp_size as usize)
+                        } else {
+                            decoder.decode_non_solid_member(&packed, unp_size as usize)
+                        };
+                        match decoded {
+                            Ok(out) => {
+                                self.decoded_compressed = true;
+                                if out.len() as u64 != unp_size
+                                    || (unp_size > 0
+                                        && crate::util::crc32(&out) != file_crc)
+                                {
+                                    failure =
+                                        Some(data_crc_failure());
+                                }
+                                data = out;
+                            }
+                            Err(e2) => {
+                                failure = Some(if encrypted {
+                                    Error::PasswordIncorrect
+                                } else {
+                                    e2
+                                })
+                            }
+                        }
+                    } else if method != 0 {
+                        failure = Some(Error::unsupported_format(
+                            "rar: RAR4 unpack version not supported",
+                        ));
+                        self.inner.seek(SeekFrom::Current(pack_size as i64))?;
                     } else {
-                        let mut buf = vec![0u8; pack_size as usize];
-                        self.inner.read_exact(&mut buf)?;
+                        let mut buf = match packed_plain.take() {
+                            Some(p) => p,
+                            None => {
+                                let mut p = vec![0u8; pack_size as usize];
+                                self.inner.read_exact(&mut p)?;
+                                p
+                            }
+                        };
+                        // 암호화 저장은 16바이트 정렬 패딩을 가지므로 원래 크기만 취한다.
+                        buf.truncate(unp_size.min(buf.len() as u64) as usize);
                         if unp_size > 0
                             && (buf.len() as u64 != unp_size
                                 || crate::util::crc32(&buf) != file_crc)
                         {
-                            failure = Some(Error::corrupted("rar: RAR4 data crc mismatch"));
+                            failure = Some(data_crc_failure());
                         }
                         data = buf;
                     }
@@ -2178,6 +2483,9 @@ impl<R: Read + Seek> FormatReader for Rar4Reader<R> {
                         meta.permissions = crate::metadata::Permissions::regular(0o444);
                     }
                     meta.method = CompressionMethod::Store;
+                    if method == 5 && unp_ver >= 29 {
+                        meta.method = CompressionMethod::Ppmd;
+                    }
                     self.meta.entry_count += 1;
                     self.meta.total_size = self.meta.total_size.saturating_add(meta.size);
                     self.meta.compressed_size =
@@ -2238,6 +2546,249 @@ impl<R: Read + Seek> FormatReader for Rar4Reader<R> {
 }
 
 /// 서명을 보고 RAR4 또는 RAR5 리더를 만든다.
+// RAR 1.3 파일 체크섬: 바이트마다 더하고 왼쪽으로 1비트 회전한다.
+fn rar13_checksum(data: &[u8]) -> u16 {
+    let mut value: u16 = 0;
+    for &byte in data {
+        value = value.wrapping_add(byte as u16).rotate_left(1);
+    }
+    value
+}
+
+struct Rar13Current {
+    data: Cursor<Vec<u8>>,
+    failure: Option<Error>,
+}
+
+/// RAR 1.3 archive reader. Stored and unpack-15 compressed entries are
+/// decoded, including encrypted payloads when a password is supplied.
+/// Split entries fail explicitly on read.
+pub struct Rar13Reader<R: Read + Seek> {
+    inner: R,
+    meta: ArchiveMetadata,
+    current: Option<Rar13Current>,
+    finished: bool,
+    main_read: bool,
+    solid_archive: bool,
+    entries_seen: usize,
+    decoder: crate::codec::rar15_impl::Rar15Decoder,
+    password: Option<Vec<u8>>,
+}
+
+impl<R: Read + Seek> Rar13Reader<R> {
+    pub fn new(inner: R) -> Result<Self> {
+        Self::new_with_password(inner, None)
+    }
+
+    pub fn new_with_password(mut inner: R, password: Option<&[u8]>) -> Result<Self> {
+        let mut sig = [0u8; 4];
+        inner.read_exact(&mut sig)?;
+        if sig != RAR13_SIGNATURE {
+            return Err(Error::invalid_header("rar: bad RAR13 signature"));
+        }
+        Ok(Self {
+            inner,
+            meta: ArchiveMetadata {
+                format: Format::Rar,
+                ..Default::default()
+            },
+            current: None,
+            finished: false,
+            main_read: false,
+            solid_archive: false,
+            entries_seen: 0,
+            decoder: crate::codec::rar15_impl::Rar15Decoder::new(),
+            password: password.map(|pw| pw.to_vec()),
+        })
+    }
+}
+
+impl<R: Read + Seek> FormatReader for Rar13Reader<R> {
+    fn next_entry(&mut self) -> Result<Option<EntryMetadata>> {
+        if self.finished {
+            return Ok(None);
+        }
+        if !self.main_read {
+            self.main_read = true;
+            let mut hdr = [0u8; 3];
+            self.inner.read_exact(&mut hdr)?;
+            let head_size = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+            if head_size < 7 {
+                return Err(Error::corrupted("rar: short RAR13 main header"));
+            }
+            self.solid_archive = hdr[2] & 0x08 != 0;
+            if head_size > 7 {
+                self.inner
+                    .seek(SeekFrom::Current((head_size - 7) as i64))?;
+            }
+        }
+        let mut prefix = [0u8; 21];
+        match self.inner.read_exact(&mut prefix) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.finished = true;
+                return Ok(None);
+            }
+            Err(e) => return Err(Error::from(e)),
+        }
+        let pack_size = u32::from_le_bytes(prefix[0..4].try_into().unwrap()) as u64;
+        let unp_size = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as u64;
+        let file_crc = u16::from_le_bytes([prefix[8], prefix[9]]);
+        let head_size = u16::from_le_bytes([prefix[10], prefix[11]]) as usize;
+        let time = u32::from_le_bytes(prefix[12..16].try_into().unwrap());
+        let attr = prefix[16];
+        let flags = prefix[17];
+        let name_size = prefix[19] as usize;
+        let method = prefix[20];
+        if head_size < 21 + name_size {
+            return Err(Error::corrupted("rar: short RAR13 file header"));
+        }
+        let mut rest = vec![0u8; head_size - 21];
+        self.inner.read_exact(&mut rest)?;
+        let name = crate::util::decode_name_cp949(&rest[..name_size]).replace('\\', "/");
+        let encrypted = flags & 0x04 != 0;
+        let split = flags & 0x03 != 0;
+        let is_dir = attr & 0x10 != 0;
+        let mut packed_plain: Option<Vec<u8>> = None;
+        let mut encrypted_failure: Option<Error> = None;
+        let mut packed_consumed = false;
+        if encrypted {
+            match &self.password {
+                None => {
+                    encrypted_failure = Some(Error::PasswordRequired);
+                }
+                Some(pw) => {
+                    let mut packed = vec![0u8; pack_size as usize];
+                    self.inner.read_exact(&mut packed)?;
+                    packed_consumed = true;
+                    crate::codec::rar_crypto::Rar13Cipher::new(pw)
+                        .decrypt_in_place(&mut packed);
+                    packed_plain = Some(packed);
+                }
+            }
+        }
+        let data_crc_failure = || {
+            if encrypted {
+                Error::PasswordIncorrect
+            } else {
+                Error::corrupted("rar: RAR13 data crc mismatch")
+            }
+        };
+
+        let mut failure: Option<Error> = None;
+        let mut data: Vec<u8> = Vec::new();
+        if let Some(e2) = encrypted_failure {
+            failure = Some(e2);
+            if !packed_consumed {
+                self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+            }
+        } else if split {
+            failure = Some(Error::unsupported_format(
+                "rar: RAR13 split volumes not supported",
+            ));
+            self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+        } else if is_dir {
+            self.inner.seek(SeekFrom::Current(pack_size as i64))?;
+            self.entries_seen += 1;
+        } else if method == 0 {
+            let mut buf = match packed_plain.take() {
+                Some(p) => p,
+                None => {
+                    let mut p = vec![0u8; pack_size as usize];
+                    self.inner.read_exact(&mut p)?;
+                    p
+                }
+            };
+            if buf.len() as u64 != unp_size || rar13_checksum(&buf) != file_crc {
+                failure = Some(data_crc_failure());
+            } else {
+                self.entries_seen += 1;
+            }
+            data = buf;
+        } else {
+            let packed = match packed_plain.take() {
+                Some(p) => p,
+                None => {
+                    let mut p = vec![0u8; pack_size as usize];
+                    self.inner.read_exact(&mut p)?;
+                    p
+                }
+            };
+            let solid_cont = self.solid_archive && self.entries_seen > 0;
+            match self.decoder.decode_member(&packed, unp_size as usize, solid_cont) {
+                Ok(out) => {
+                    if out.len() as u64 != unp_size || rar13_checksum(&out) != file_crc {
+                        failure = Some(data_crc_failure());
+                    } else {
+                        self.entries_seen += 1;
+                    }
+                    data = out;
+                }
+                Err(e2) => {
+                    failure = Some(if encrypted {
+                        Error::PasswordIncorrect
+                    } else {
+                        e2
+                    })
+                }
+            }
+        }
+
+        let mut meta = if is_dir {
+            EntryMetadata::directory(name)
+        } else {
+            EntryMetadata::file(name)
+        };
+        if !is_dir {
+            meta.size = unp_size;
+            meta.compressed_size = pack_size;
+        }
+        meta.crc32 = u32::from(file_crc);
+        meta.times.mtime = rar4_dos_to_unix(time);
+        if attr & 0x01 != 0 && !is_dir {
+            meta.permissions = crate::metadata::Permissions::regular(0o444);
+        }
+        self.meta.entry_count += 1;
+        self.meta.total_size = self.meta.total_size.saturating_add(meta.size);
+        self.meta.compressed_size =
+            self.meta.compressed_size.saturating_add(meta.compressed_size);
+        self.current = Some(Rar13Current {
+            data: Cursor::new(data),
+            failure,
+        });
+        Ok(Some(meta))
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let Some(current) = self.current.as_mut() else {
+            return Ok(0);
+        };
+        if let Some(e) = current.failure.take() {
+            return Err(e);
+        }
+        current.data.read(buf).map_err(Error::from)
+    }
+
+    fn read_to_end(&mut self) -> Result<Vec<u8>> {
+        let Some(current) = self.current.as_mut() else {
+            return Ok(Vec::new());
+        };
+        if let Some(e) = current.failure.take() {
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        current
+            .data
+            .read_to_end(&mut out)
+            .map_err(Error::from)?;
+        Ok(out)
+    }
+
+    fn archive_metadata(&self) -> &ArchiveMetadata {
+        &self.meta
+    }
+}
+
 pub fn open_reader<R: Read + Seek + 'static>(
     mut inner: R,
     password: Option<&[u8]>,
@@ -2247,11 +2798,14 @@ pub fn open_reader<R: Read + Seek + 'static>(
     inner.read_exact(&mut sig)?;
     let is_rar5 = sig == RAR5_SIGNATURE;
     let is_rar4 = sig[..7] == RAR4_SIGNATURE;
+    let is_rar13 = sig[..4] == RAR13_SIGNATURE;
     inner.seek(SeekFrom::Start(start))?;
     if is_rar5 {
         Ok(Box::new(RarReader::new_with_password(inner, password)?))
     } else if is_rar4 {
-        Ok(Box::new(Rar4Reader::new(inner)?))
+        Ok(Box::new(Rar4Reader::new_with_password(inner, password)?))
+    } else if is_rar13 {
+        Ok(Box::new(Rar13Reader::new_with_password(inner, password)?))
     } else {
         Err(Error::invalid_header("rar: bad signature"))
     }
@@ -2559,6 +3113,199 @@ mod tests {
         assert!(names.iter().any(|n| n == "game/config/settings.ini"), "{names:?}");
         assert!(names.iter().any(|n| n == "game/many/file03.txt"), "{names:?}");
         assert!(saw_unsupported);
+    }
+
+    #[test]
+    fn rar4_unpack29_extracts_settings() {
+        // unpack 29 LZ 항목을 참조 디코더 출력과 바이트 단위로 대조합니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar4_lz.rar");
+        let expected = include_bytes!("../../tests/fixtures/rar4_settings.expected");
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let mut saw_settings = false;
+        while let Some(meta) = reader.next_entry().unwrap() {
+            let data = reader.read_to_end().unwrap();
+            assert_eq!(data.len() as u64, meta.size, "{}", meta.name);
+            if meta.name == "game/config/settings.ini" {
+                assert_eq!(data.as_slice(), expected);
+                saw_settings = true;
+            }
+        }
+        assert!(saw_settings);
+    }
+
+    #[test]
+    fn rar4_ppmd29_extracts() {
+        // 참조 라이터가 만든 unpack 29 PPMd 아카이브를 해독합니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar4_ppmd29.rar");
+        let mut seed = 0x1234_5678u32;
+        let words: [&[u8]; 8] = [
+            b"alpha ", b"beta ", b"gamma ", b"delta ", b"epsilon ", b"zeta ", b"eta ",
+            b"theta ",
+        ];
+        let mut expected = Vec::new();
+        while expected.len() < 150_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            expected.extend_from_slice(words[((seed >> 16) % 8) as usize]);
+        }
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-ppmd.txt");
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+        assert!(reader.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn rar4_standard_filters_extract() {
+        // E8와 Delta 표준 VM 필터가 적용된 unpack 29 아카이브를 해독합니다.
+        let e8 = include_bytes!("../../tests/fixtures/rar4_e8.rar");
+        let mut reader = open_reader(Cursor::new(&e8[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-e8.bin");
+        let expected = b"\xe8\x00\x00\x00\x00facade rar29 e8 filter payload\n".repeat(12);
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+
+        let delta = include_bytes!("../../tests/fixtures/rar4_delta.rar");
+        let mut reader = open_reader(Cursor::new(&delta[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-delta.bin");
+        let expected: Vec<u8> = (0..20000u32).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+
+        let itanium = include_bytes!("../../tests/fixtures/rar4_itanium.rar");
+        let mut reader = open_reader(Cursor::new(&itanium[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-itanium.bin");
+        let mut expected = vec![0u8; 48];
+        expected[16] = 22;
+        expected[21] = 20;
+        expected.extend_from_slice(b"facade rar29 itanium filter payload\n");
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+
+        let rgb = include_bytes!("../../tests/fixtures/rar4_rgb.rar");
+        let mut reader = open_reader(Cursor::new(&rgb[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-rgb.bin");
+        let expected: Vec<u8> = (0..96u32).map(|i| ((i * 37 + 17) & 0xff) as u8).collect();
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+
+        let audio = include_bytes!("../../tests/fixtures/rar4_audio.rar");
+        let mut reader = open_reader(Cursor::new(&audio[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-audio.bin");
+        let expected: Vec<u8> = (0..8192u32).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+    }
+
+    #[test]
+    fn rar4_solid_e8_extracts() {
+        // 솔리드 unpack 29 아카이브의 두 항목을 이어서 해독합니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar4_solid_e8.rar");
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let first = b"\xe8\x00\x00\x00\x00facade rar29 solid e8 first payload\n".repeat(12);
+        let second = b"\xe8\x00\x00\x00\x00facade rar29 solid e8 second payload\n".repeat(12);
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-solid-e8-first.bin");
+        assert_eq!(reader.read_to_end().unwrap(), first);
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-solid-e8-second.bin");
+        assert_eq!(reader.read_to_end().unwrap(), second);
+        assert!(reader.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn rar13_fixtures_extract() {
+        // 실제 RAR 1.3 아카이브의 저장/압축/솔리드 항목을 해독합니다.
+        let big = include_bytes!("../../tests/fixtures/rar15_big.rar");
+        let mut reader = open_reader(Cursor::new(&big[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "BIG80K.TXT");
+        assert_eq!(meta.size, 81920);
+        assert_eq!(reader.read_to_end().unwrap().len(), 81920);
+        assert!(reader.next_entry().unwrap().is_none());
+
+        let solid = include_bytes!("../../tests/fixtures/rar15_solid.rar");
+        let mut reader = open_reader(Cursor::new(&solid[..]), None).unwrap();
+        let mut sizes = Vec::new();
+        while let Some(meta) = reader.next_entry().unwrap() {
+            assert_eq!(reader.read_to_end().unwrap().len() as u64, meta.size);
+            sizes.push(meta.size);
+        }
+        assert_eq!(sizes, [81920, 33, 10]);
+
+        let repeat = include_bytes!("../../tests/fixtures/rar15_repeat.rar");
+        let mut reader = open_reader(Cursor::new(&repeat[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "REPEATB.BIN");
+        assert_eq!(reader.read_to_end().unwrap().len(), 8192);
+    }
+
+    #[test]
+    fn acid_archive_extracts() {
+        // unpack 20 torture 아카이브의 전 항목이 CRC 검증과 함께 읽힙니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar4_acid.rar");
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let mut count = 0usize;
+        while let Some(meta) = reader.next_entry().unwrap() {
+            assert_eq!(reader.read_to_end().unwrap().len() as u64, meta.size, "{}", meta.name);
+            count += 1;
+        }
+        assert_eq!(count, 28);
+    }
+
+    #[test]
+    fn rar13_encrypted_extracts() {
+        // RAR 1.3 암호 항목(압축/저장)을 해독하고 비밀번호 오류를 확인합니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar13_password.rar");
+        let expected = include_bytes!("../../tests/fixtures/rar13_readme.expected");
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "README");
+        assert!(matches!(reader.read_to_end(), Err(Error::PasswordRequired)));
+        let mut reader = open_reader(Cursor::new(&bytes[..]), Some(b"password")).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "README");
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+        let mut reader = open_reader(Cursor::new(&bytes[..]), Some(b"wrong")).unwrap();
+        let _ = reader.next_entry().unwrap();
+        assert!(matches!(reader.read_to_end(), Err(Error::PasswordIncorrect)));
+
+        let stored = include_bytes!("../../tests/fixtures/rar13_store_password.rar");
+        let mut reader = open_reader(Cursor::new(&stored[..]), Some(b"password")).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "SECRET.TXT");
+        assert_eq!(reader.read_to_end().unwrap(), b"Stored encrypted fixture.\r\n");
+    }
+
+    #[test]
+    fn rar4_encrypted_data_and_headers_extract() {
+        // 데이터 암호와 헤더 암호 아카이브를 해독합니다.
+        let bytes = include_bytes!("../../tests/fixtures/rar4_enc_data.rar");
+        let expected = b"\xe8\x00\x00\x00\x00facade rar29 encrypted e8 payload\n".repeat(12);
+        let mut reader = open_reader(Cursor::new(&bytes[..]), None).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-encrypted-e8.bin");
+        assert!(matches!(reader.read_to_end(), Err(Error::PasswordRequired)));
+        let mut reader = open_reader(Cursor::new(&bytes[..]), Some(b"wrong")).unwrap();
+        let _ = reader.next_entry().unwrap();
+        assert!(reader.read_to_end().is_err());
+        let mut reader = open_reader(Cursor::new(&bytes[..]), Some(b"password")).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar29-encrypted-e8.bin");
+        assert_eq!(reader.read_to_end().unwrap(), expected);
+        assert!(reader.next_entry().unwrap().is_none());
+
+        let hbytes = include_bytes!("../../tests/fixtures/rar4_enc_header.rar");
+        let hexpected =
+            b"\xe8\x00\x00\x00\x00facade rar30 header encrypted e8 payload\n".repeat(12);
+        let mut reader = open_reader(Cursor::new(&hbytes[..]), None).unwrap();
+        assert!(matches!(reader.next_entry(), Err(Error::PasswordRequired)));
+        let mut reader = open_reader(Cursor::new(&hbytes[..]), Some(b"wrong")).unwrap();
+        assert!(matches!(reader.next_entry(), Err(Error::PasswordIncorrect)));
+        let mut reader = open_reader(Cursor::new(&hbytes[..]), Some(b"password")).unwrap();
+        let meta = reader.next_entry().unwrap().unwrap();
+        assert_eq!(meta.name, "rar30-header-encrypted-e8.bin");
+        assert_eq!(reader.read_to_end().unwrap(), hexpected);
+        assert!(reader.next_entry().unwrap().is_none());
     }
 
     #[test]

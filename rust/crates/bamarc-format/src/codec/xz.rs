@@ -220,13 +220,6 @@ impl<R: Read> XzDecoder<R> {
         let has_comp_size = flags & 0x40 != 0;
         let has_uncomp_size = flags & 0x80 != 0;
         let mut pos = 2usize;
-        // 압축 크기와 해제 크기는 필터보다 먼저 온다.
-        if has_comp_size {
-            parse_varint(&header, &mut pos)?;
-        }
-        if has_uncomp_size {
-            parse_varint(&header, &mut pos)?;
-        }
         let mut dict_prop: u8 = 0;
         for filter_index in 0..num_filters {
             let id = parse_varint(&header, &mut pos)?;
@@ -247,6 +240,12 @@ impl<R: Read> XzDecoder<R> {
         }
         if num_filters != 1 {
             return Err(invalid("지원하지 않는 XZ 필터 수입니다"));
+        }
+        if has_comp_size {
+            parse_varint(&header, &mut pos)?;
+        }
+        if has_uncomp_size {
+            parse_varint(&header, &mut pos)?;
         }
         if dict_prop > 40 {
             return Err(invalid("LZMA2 사전 크기가 맞지 않습니다"));

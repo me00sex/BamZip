@@ -7,7 +7,8 @@
 //! header record.  The archive ends with the magic and a zero header size.
 //!
 //! Supported compression methods: stored (0) and the classic ARJ LZ77
-//! coders (1 to 4).  Garbled (encrypted) payloads need a password.
+//! coders (1 to 4).  Garbled payloads (Garble XOR and GOST40) are
+//! decrypted when a password is supplied via `with_password`.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -100,6 +101,7 @@ pub struct ArjReader<R: Read + Seek> {
     finished: bool,
     password: Option<Vec<u8>>,
     main_read: bool,
+    encryption_version: u8,
 }
 
 impl<R: Read + Seek> ArjReader<R> {
@@ -116,6 +118,7 @@ impl<R: Read + Seek> ArjReader<R> {
             finished: false,
             password: None,
             main_read: false,
+            encryption_version: 0,
         })
     }
 
@@ -131,7 +134,11 @@ impl<R: Read + Seek> ArjReader<R> {
         }
         self.main_read = true;
         match read_header_record(&mut self.inner)? {
-            Some(_) => Ok(()),
+            Some(bytes) => {
+                // 암호화 버전은 메인 헤더의 28번째 바이트에 있다.
+                self.encryption_version = bytes.get(28).copied().unwrap_or(0);
+                Ok(())
+            }
             None => {
                 self.finished = true;
                 Ok(())
@@ -150,6 +157,7 @@ struct ArjHeader {
     file_type: u8,
     file_mode: u16,
     mtime: u32,
+    modifier: u8,
     name: String,
 }
 
@@ -172,6 +180,7 @@ fn parse_file_header(b: &[u8]) -> Option<ArjHeader> {
         method: b[5],
         flags: b[4],
         file_type: b[6],
+        modifier: b[7],
         file_mode: u16::from_le_bytes([b[26], b[27]]),
         mtime: u32_at(8),
         name: decode_name_cp949(&name_bytes[..name_len]),
@@ -206,9 +215,10 @@ impl<R: Read + Seek> FormatReader for ArjReader<R> {
         };
         let mut data = vec![0u8; header.comp_size as usize];
         self.inner.read_exact(&mut data)?;
-        if header.flags & FLAG_GARBLED != 0 {
+        let garbled = header.flags & FLAG_GARBLED != 0;
+        if garbled {
             let pw = self.password.as_deref().ok_or(Error::PasswordRequired)?;
-            data = decrypt_garbled(&data, pw)?;
+            data = decrypt_garbled(&data, pw, header.modifier, self.encryption_version, header.mtime)?;
         }
         let stored_len = data.len() as u64;
         let plain = match header.method {
@@ -223,6 +233,9 @@ impl<R: Read + Seek> FormatReader for ArjReader<R> {
                 )))
             }
         };
+        if garbled && crate::util::crc32(&plain) != header.crc {
+            return Err(Error::PasswordIncorrect);
+        }
         let is_dir = header.file_type == 3
             || header.name.ends_with(['/', '\\'])
             || header.file_mode & 0x10 != 0;
@@ -435,25 +448,184 @@ fn arj_unshuffle(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Simple obfuscation used by `arj -g` (decrypt the "garbled" payload).
-fn decrypt_garbled(data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
+/// `arj -g` garbled payload decryption (versions 0-1: XOR garble,
+/// version 2: GOST 28147-89 with a 40-bit key in CFB mode).
+fn decrypt_garbled(data: &[u8], password: &[u8], modifier: u8, version: u8, mtime: u32) -> Result<Vec<u8>> {
     if password.is_empty() {
         return Err(Error::PasswordRequired);
     }
     let mut out = data.to_vec();
-    // ARJ crypt uses a 3-key LCG seeded from the password, identical in
-    // spirit to ZipCrypto but with its own mixing; the classic algorithm is
-    // reproduced in `garble.c` (public domain).  The 12-byte header carries
-    // the timestamp used as the initial value.
-    let mut key: u32 = 0;
-    for &b in password {
-        key = key.wrapping_mul(31).wrapping_add(b as u32);
-    }
-    for b in out.iter_mut() {
-        key = key.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        *b ^= (key >> 16) as u8;
+    match version {
+        0 | 1 => {
+            let mut idx = 0usize;
+            for byte in out.iter_mut() {
+                *byte ^= modifier.wrapping_add(password[idx]);
+                idx += 1;
+                if idx >= password.len() {
+                    idx = 0;
+                }
+            }
+        }
+        2 => {
+            Gost40::new(password, modifier, mtime).decrypt(&mut out);
+        }
+        _ => return Err(Error::UnsupportedEncryption("arj GOST-256")),
     }
     Ok(out)
+}
+
+const GOST_SBOX: [[u8; 16]; 8] = [
+    [0x01, 0x0F, 0x0D, 0x00, 0x05, 0x07, 0x0A, 0x04, 0x09, 0x02, 0x03, 0x0E, 0x06, 0x0B, 0x08, 0x0C],
+    [0x0D, 0x0B, 0x04, 0x01, 0x03, 0x0F, 0x05, 0x09, 0x00, 0x0A, 0x0E, 0x07, 0x06, 0x08, 0x02, 0x0C],
+    [0x04, 0x0B, 0x0A, 0x00, 0x07, 0x02, 0x01, 0x0D, 0x03, 0x06, 0x08, 0x05, 0x09, 0x0C, 0x0F, 0x0E],
+    [0x06, 0x0C, 0x07, 0x01, 0x05, 0x0F, 0x0D, 0x08, 0x04, 0x0A, 0x09, 0x0E, 0x00, 0x03, 0x0B, 0x02],
+    [0x07, 0x0D, 0x0A, 0x01, 0x00, 0x08, 0x09, 0x0F, 0x0E, 0x04, 0x06, 0x0C, 0x0B, 0x02, 0x05, 0x03],
+    [0x05, 0x08, 0x01, 0x0D, 0x0A, 0x03, 0x04, 0x02, 0x0E, 0x0F, 0x0C, 0x07, 0x06, 0x00, 0x09, 0x0B],
+    [0x0E, 0x0B, 0x04, 0x0C, 0x06, 0x0D, 0x0F, 0x0A, 0x02, 0x03, 0x08, 0x01, 0x00, 0x07, 0x05, 0x09],
+    [0x04, 0x0A, 0x09, 0x02, 0x0D, 0x08, 0x00, 0x0E, 0x06, 0x0B, 0x01, 0x0C, 0x07, 0x0F, 0x05, 0x03],
+];
+
+struct Gost40 {
+    table: [[u8; 256]; 4],
+    subkeys: [u32; 8],
+    feedback: [u32; 2],
+    byte_offset: usize,
+}
+
+impl Gost40 {
+    fn new(password: &[u8], modifier: u8, file_time: u32) -> Self {
+        let mut table = [[0u8; 256]; 4];
+        for i in 0..256 {
+            table[0][i] = (GOST_SBOX[0][i >> 4] << 4) | GOST_SBOX[1][i & 0x0F];
+            table[1][i] = (GOST_SBOX[2][i >> 4] << 4) | GOST_SBOX[3][i & 0x0F];
+            table[2][i] = (GOST_SBOX[4][i >> 4] << 4) | GOST_SBOX[5][i & 0x0F];
+            table[3][i] = (GOST_SBOX[6][i >> 4] << 4) | GOST_SBOX[7][i & 0x0F];
+        }
+        let iv: [u32; 2] = [file_time, modifier as i8 as i32 as u32];
+        let mut cipher = Self {
+            table,
+            subkeys: Self::build_key(password),
+            feedback: [0, 0],
+            byte_offset: 0,
+        };
+        cipher.derive_key(&iv);
+        cipher.feedback = cipher.encrypt_block(&iv);
+        cipher
+    }
+
+    fn build_key(password: &[u8]) -> [u32; 8] {
+        let mut key_bytes = [0u8; 32];
+        if !password.is_empty() {
+            let mut pwd_idx = 0usize;
+            for round in 0..64 {
+                let byte_idx = round % 5;
+                key_bytes[byte_idx] = key_bytes[byte_idx].wrapping_add(password[pwd_idx] << (round % 7));
+                pwd_idx += 1;
+                if pwd_idx >= password.len() {
+                    pwd_idx = 0;
+                }
+            }
+        }
+        Self::bytes_to_words(&key_bytes)
+    }
+
+    fn apply(&self, data: u32) -> u32 {
+        let bytes = data.to_le_bytes();
+        let s0 = self.table[3][bytes[0] as usize];
+        let s1 = self.table[2][bytes[1] as usize];
+        let s2 = self.table[1][bytes[2] as usize];
+        let s3 = self.table[0][bytes[3] as usize];
+        let p1 = ((s3 as u16) << 8) | (s2 as u16);
+        let p2 = ((s1 as u16) << 8) | (s0 as u16);
+        let hi = (p1 << 11) | (p2 >> (16 - 11));
+        let lo = (p2 << 11) | (p1 >> (16 - 11));
+        ((hi as u32) << 16) | (lo as u32)
+    }
+
+    fn encrypt_block(&self, block: &[u32; 2]) -> [u32; 2] {
+        let (mut left, mut right) = (block[0], block[1]);
+        for _ in 0..3 {
+            for i in 0..8 {
+                let round_output = self.apply(left.wrapping_add(self.subkeys[i]));
+                let temp = right ^ round_output;
+                right = left;
+                left = temp;
+            }
+        }
+        for i in (0..8).rev() {
+            let round_output = self.apply(left.wrapping_add(self.subkeys[i]));
+            let temp = right ^ round_output;
+            right = left;
+            left = temp;
+        }
+        [right, left]
+    }
+
+    fn words_bytes(words: &[u32; 2]) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&words[0].to_le_bytes());
+        out[4..8].copy_from_slice(&words[1].to_le_bytes());
+        out
+    }
+
+    fn bytes_words(bytes: &[u8]) -> [u32; 2] {
+        [
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        ]
+    }
+
+    fn derive_key(&mut self, iv: &[u32; 2]) {
+        let mut work: [u8; 32] = {
+            let mut b = [0u8; 32];
+            for (i, word) in self.subkeys.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            b
+        };
+        let saved = self.subkeys;
+        self.subkeys = [3, 10, 6, 12, 5, 9, 0, 7];
+        self.feedback = self.encrypt_block(iv);
+        self.subkeys = saved;
+        for _ in 0..2048 {
+            self.cfb_encrypt(&mut work);
+        }
+        self.subkeys = Self::bytes_to_words(&work);
+    }
+
+    fn cfb_encrypt(&mut self, data: &mut [u8]) {
+        for chunk in data.chunks_mut(8) {
+            self.feedback = self.encrypt_block(&self.feedback);
+            let mut fb_bytes = Self::words_bytes(&self.feedback);
+            for (byte, fb) in chunk.iter_mut().zip(fb_bytes.iter_mut()) {
+                *byte ^= *fb;
+                *fb = *byte;
+            }
+            self.feedback = Self::bytes_words(&fb_bytes);
+        }
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) {
+        for byte in data.iter_mut() {
+            if self.byte_offset == 0 {
+                self.feedback = self.encrypt_block(&self.feedback);
+            }
+            let mut fb_bytes = Self::words_bytes(&self.feedback);
+            let ciphertext = *byte;
+            *byte = ciphertext ^ fb_bytes[self.byte_offset];
+            fb_bytes[self.byte_offset] = ciphertext;
+            self.feedback = Self::bytes_words(&fb_bytes);
+            self.byte_offset = (self.byte_offset + 1) % 8;
+        }
+    }
+
+    fn bytes_to_words(bytes: &[u8; 32]) -> [u32; 8] {
+        let mut words = [0u32; 8];
+        for i in 0..8 {
+            words[i] = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        words
+    }
 }
 
 struct BitReader<'a> {
@@ -831,6 +1003,38 @@ mod tests {
             let data = reader.read_to_end().unwrap();
             assert_eq!(data.as_slice(), expected.as_slice(), "{fixture}");
             assert_eq!(crate::util::crc32(&data), 0x7B5D04BC, "{fixture}");
+        }
+    }
+
+    #[test]
+    fn reads_encrypted_arj_fixtures() {
+        // 실제 garble와 GOST40 방식으로 암호화한 ARJ를 풉니다. 비밀번호는 secret이다.
+        let expected = include_bytes!("../../tests/fixtures/arj_expected_license.txt");
+        for fixture in ["arj_garble.arj", "arj_gost40.arj"] {
+            let bytes: &[u8] = match fixture {
+                "arj_garble.arj" => include_bytes!("../../tests/fixtures/arj_garble.arj"),
+                _ => include_bytes!("../../tests/fixtures/arj_gost40.arj"),
+            };
+            let mut reader =
+                ArjReader::new(Cursor::new(bytes)).unwrap().with_password("secret");
+            let meta = reader.next_entry().unwrap().unwrap();
+            assert_eq!(meta.name, "LICENSE", "{fixture}");
+            let data = reader.read_to_end().unwrap();
+            assert_eq!(data.as_slice(), expected.as_slice(), "{fixture}");
+            assert_eq!(crate::util::crc32(&data), 0x7B5D04BC, "{fixture}");
+            // 비밀번호가 없으면 명시적 오류가 납니다.
+            let mut bare = ArjReader::new(Cursor::new(bytes)).unwrap();
+            assert!(
+                matches!(bare.next_entry(), Err(Error::PasswordRequired)),
+                "{fixture} without password"
+            );
+            // 틀린 비밀번호는 CRC 불일치로 드러납니다.
+            let mut wrong =
+                ArjReader::new(Cursor::new(bytes)).unwrap().with_password("wrong");
+            assert!(
+                matches!(wrong.next_entry(), Err(Error::PasswordIncorrect)),
+                "{fixture} with wrong password"
+            );
         }
     }
 
