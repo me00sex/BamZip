@@ -205,17 +205,28 @@ fn split_parts(archive: &Path) -> Option<(Vec<PathBuf>, String)> {
             }
         }
         let main = main?;
-        let mut parts = vec![main.clone()];
+        // ZIP 스패닝은 .z01이 먼저고 .zip이 마지막이다. 나머지는 메인 파일이 먼저다.
+        let main_is_zip = main.extension().map(|e| e.to_string_lossy().to_ascii_lowercase() == "zip").unwrap_or(false);
+        let mut zparts: Vec<PathBuf> = Vec::new();
         let mut n = 1u32;
         loop {
             let p = main.with_extension(format!("z{:02}", n));
             if p.exists() {
-                parts.push(p);
+                zparts.push(p);
                 n += 1;
             } else {
                 break;
             }
         }
+        let mut parts = if main_is_zip {
+            let mut ordered = zparts;
+            ordered.push(main.clone());
+            ordered
+        } else {
+            let mut ordered = vec![main.clone()];
+            ordered.extend(zparts);
+            ordered
+        };
         if parts.len() < 2 {
             return None;
         }
@@ -242,17 +253,26 @@ fn split_parts(archive: &Path) -> Option<(Vec<PathBuf>, String)> {
     }
     // 메인 파일을 직접 받은 경우이다.
     if archive.with_extension("z01").exists() {
-        let mut parts = vec![archive.to_path_buf()];
+        let mut zparts: Vec<PathBuf> = Vec::new();
         let mut n = 1u32;
         loop {
             let p = archive.with_extension(format!("z{:02}", n));
             if p.exists() {
-                parts.push(p);
+                zparts.push(p);
                 n += 1;
             } else {
                 break;
             }
         }
+        let parts = if ext == "zip" {
+            let mut ordered = zparts;
+            ordered.push(archive.to_path_buf());
+            ordered
+        } else {
+            let mut ordered = vec![archive.to_path_buf()];
+            ordered.extend(zparts);
+            ordered
+        };
         return Some((parts, file_name));
     }
     None
