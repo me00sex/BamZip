@@ -11,6 +11,7 @@ use crate::error::Result;
 
 // 자체 구현 코덱은 외부 의존이 없어 기능 게이트 없이 항상 컴파일한다.
 // (기능 이름들은 호환을 위해 남겨두며 codec_for 디스패치만 게이트를 따른다.)
+pub mod alz_deflate;
 pub mod brotli;
 pub mod brotli_context_lut;
 pub mod brotli_transforms;

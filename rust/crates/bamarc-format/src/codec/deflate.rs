@@ -22,6 +22,9 @@ const DIST_EXTRA: [u8; 30] = [
     13, 13,
 ];
 
+/// 동적 블록의 코드 길이 메타 순서이다(RFC 1951 §3.2.7).
+pub const STD_META_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
@@ -242,6 +245,7 @@ impl BitWriter {
 // 원본 Deflate 스트림을 푸는 디코더이다.
 pub struct DeflateDecoder<R: Read> {
     reader: BitReader<R>,
+    meta_order: [u8; 19],
     need_header: bool,
     final_block: bool,
     in_stored: bool,
@@ -265,11 +269,19 @@ impl<R: Read> DeflateDecoder<R> {
             stored_left: 0,
             literal_table: None,
             distance_table: None,
+            meta_order: STD_META_ORDER,
             window: Vec::new(),
             out_buf: Vec::new(),
             out_pos: 0,
             finished: false,
         }
+    }
+
+    // 코드 길이 메타 순서를 지정해 디코더를 만든다(ALZ 난독화 deflate용).
+    pub fn new_with_meta_order(reader: R, meta_order: [u8; 19]) -> Self {
+        let mut decoder = Self::new(reader);
+        decoder.meta_order = meta_order;
+        decoder
     }
 
     // 스트림을 끝낸 뒤 남은 내부 바이트와 함께 원래 리더를 돌려준다.
@@ -293,10 +305,10 @@ impl<R: Read> DeflateDecoder<R> {
         let hlit = self.reader.bits(5)? as usize + 257;
         let hdist = self.reader.bits(5)? as usize + 1;
         let hclen = self.reader.bits(4)? as usize + 4;
-        const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        let order = self.meta_order;
         let mut cl_lengths = [0u8; 19];
-        for &slot in ORDER.iter().take(hclen) {
-            cl_lengths[slot] = self.reader.bits(3)? as u8;
+        for &slot in order.iter().take(hclen) {
+            cl_lengths[slot as usize] = self.reader.bits(3)? as u8;
         }
         let cl_table = Huffman::build(&cl_lengths)?;
         let total = hlit + hdist;
